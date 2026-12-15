@@ -1,0 +1,7 @@
+target/
+.idea/
+*.iml
+.DS_Store
+*.log
+*.class
+hs_err_pid*

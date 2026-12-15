@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>io.raftkv</groupId>
+        <artifactId>raftkv-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>chaos-tests</artifactId>
+    <name>RaftKV Chaos &amp; Simulation Tests</name>
+    <description>Deterministic simulator, invariant checker, linearizability checker, and Docker chaos suite</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>io.raftkv</groupId>
+            <artifactId>raft-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.raftkv</groupId>
+            <artifactId>raft-storage</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.raftkv</groupId>
+            <artifactId>raft-transport</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.raftkv</groupId>
+            <artifactId>kv-server</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.raftkv</groupId>
+            <artifactId>kv-client</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>toxiproxy</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

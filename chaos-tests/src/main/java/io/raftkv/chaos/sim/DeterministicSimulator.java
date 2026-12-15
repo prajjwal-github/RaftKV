@@ -126,6 +126,7 @@ public final class DeterministicSimulator {
     private final SimulatedNetwork network;
     private final Map<NodeId, SimNode> nodes = new TreeMap<>();
     private final Map<Long, Consumer<ClientResult>> clientCallbacks = new HashMap<>();
+    private final Map<Long, String> pendingReadKeys = new HashMap<>();
     private long nextRequestId = 1L;
     private long diskLatencyMillis = 1L;
     private Runnable postStepHook;
@@ -318,6 +319,24 @@ public final class DeterministicSimulator {
         return reqId;
     }
 
+    public long readKey(NodeId target, String key, Consumer<ClientResult> callback) {
+        long reqId = nextRequestId++;
+        if (callback != null) {
+            clientCallbacks.put(reqId, callback);
+        }
+        SimNode node = nodes.get(target);
+        if (node == null || node.crashed) {
+            if (callback != null) {
+                callback.accept(new ClientResult.Rejected("Node unavailable: " + target));
+            }
+            return reqId;
+        }
+        pendingReadKeys.put(reqId, key);
+        trace.record(clock.nowMillis(), 0, "CLIENT_READ_KEY", target + ":key=" + key + ":req=" + reqId);
+        processEffects(node, node.raftNode.handle(new RaftEvent.ReadIndexRequest(reqId)));
+        return reqId;
+    }
+
     public long configChange(NodeId target, ConfigChange change, Consumer<ClientResult> callback) {
         long reqId = nextRequestId++;
         if (callback != null) {
@@ -406,9 +425,18 @@ public final class DeterministicSimulator {
                 }
                 case RaftEffect.CancelTimer cancel -> node.activeTimers.remove(cancel.timerType());
                 case RaftEffect.CompleteClientRequest complete -> {
+                    String readKey = pendingReadKeys.remove(complete.requestId());
+                    ClientResult resolved = complete.result();
+                    if (readKey != null && resolved instanceof ClientResult.Success s
+                        && node.stateMachine instanceof io.raftkv.server.KvStateMachine kvSm) {
+                        var val = kvSm.getDirect(readKey);
+                        var kvResp = val.map(io.raftkv.server.KvResponse::getHit)
+                            .orElseGet(io.raftkv.server.KvResponse::getMiss);
+                        resolved = new ClientResult.Success(s.index(), kvResp.encode());
+                    }
                     Consumer<ClientResult> cb = clientCallbacks.remove(complete.requestId());
                     if (cb != null) {
-                        cb.accept(complete.result());
+                        cb.accept(resolved);
                     }
                 }
             }

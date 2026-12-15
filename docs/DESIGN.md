@@ -285,6 +285,9 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
 | Linearizability verification | `WingGongChecker`, `HistoryRecorder`, `HistoryExporter` | P-compositionality by key, memoized DFS, `INFO` interval handling, JSON/EDN export |
 | §7 Log compaction & snapshots | `RaftNode#maybeTriggerSnapshot`, `SnapshotStore` | Threshold-based async snapshot + prefix truncation |
 | §7, Figure 13 InstallSnapshot RPC | `RaftNode#handleInstallSnapshotRequest`, `RaftNode#sendInstallSnapshotChunk` | Chunked snapshot streaming + matching-suffix retention |
+| §8 Linearizable reads (ReadIndex) | `RaftNode#handleReadIndexRequest`, `RaftNode#ackReadIndices` | NOOP commit barrier + heartbeat quorum confirmation |
+| Ongaro §9.6 Pre-Vote & §6.2 CheckQuorum | `RaftNode#startPreVote`, `RaftNode#hasActiveQuorum` | Prevents partitioned term inflation & steps down isolated leaders |
+| §8 Idempotent client sessions | `KvStateMachine#apply`, `KvStateMachine#snapshot` | `(clientId, sequenceNumber)` dedup table persisted in snapshots |
 
 ## 6. Common Raft Pitfalls Checklist
 

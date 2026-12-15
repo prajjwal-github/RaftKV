@@ -63,6 +63,7 @@ public final class RaftServerNode implements AutoCloseable {
     private final ScheduledExecutorService timerScheduler;
     private final Map<TimerType, ScheduledFuture<?>> activeTimers = new EnumMap<>(TimerType.class);
     private final Map<Long, CompletableFuture<ClientResult>> pendingRequests = new ConcurrentHashMap<>();
+    private final Map<Long, String> pendingReadKeys = new ConcurrentHashMap<>();
     private final AtomicLong nextRequestId = new AtomicLong(1L);
     private volatile boolean closed = false;
 
@@ -149,7 +150,12 @@ public final class RaftServerNode implements AutoCloseable {
         long reqId = nextRequestId.getAndIncrement();
         CompletableFuture<ClientResult> fut = new CompletableFuture<>();
         pendingRequests.put(reqId, fut);
-        enqueueEvent(new RaftEvent.ClientPropose(reqId, command.encode()));
+        if (command instanceof KvCommand.Get get && config.raftConfig().readIndexEnabled()) {
+            pendingReadKeys.put(reqId, get.key());
+            enqueueEvent(new RaftEvent.ReadIndexRequest(reqId));
+        } else {
+            enqueueEvent(new RaftEvent.ClientPropose(reqId, command.encode()));
+        }
         return fut;
     }
 
@@ -249,9 +255,16 @@ public final class RaftServerNode implements AutoCloseable {
                     }
                 }
                 case RaftEffect.CompleteClientRequest complete -> {
+                    String readKey = pendingReadKeys.remove(complete.requestId());
+                    ClientResult resolved = complete.result();
+                    if (readKey != null && resolved instanceof ClientResult.Success s) {
+                        var val = stateMachine.getDirect(readKey);
+                        KvResponse kv = val.map(KvResponse::getHit).orElseGet(KvResponse::getMiss);
+                        resolved = new ClientResult.Success(s.index(), kv.encode());
+                    }
                     CompletableFuture<ClientResult> fut = pendingRequests.remove(complete.requestId());
                     if (fut != null) {
-                        fut.complete(complete.result());
+                        fut.complete(resolved);
                     }
                 }
             }
@@ -268,6 +281,7 @@ public final class RaftServerNode implements AutoCloseable {
             fut.complete(new ClientResult.Rejected("Server shutting down"));
         }
         pendingRequests.clear();
+        pendingReadKeys.clear();
         timerScheduler.shutdownNow();
         eventLoop.shutdownNow();
         diskExecutor.shutdown();

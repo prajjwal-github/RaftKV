@@ -53,7 +53,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - Chunked `InstallSnapshot` RPC for lagging followers and restart from snapshot
   - DoD: simulation + crash tests with snapshots; far-behind follower catches up via `InstallSnapshot`; all invariants hold
 
-- [ ] **Phase 9: ReadIndex, PreVote, CheckQuorum, dedup**
+- [x] **Phase 9: ReadIndex, PreVote, CheckQuorum, dedup**
   - `ReadIndex` linearizable reads (no-op + heartbeat quorum confirmation)
   - `PreVote` to prevent disruptive rejoined nodes
   - `CheckQuorum` so isolated leaders step down automatically

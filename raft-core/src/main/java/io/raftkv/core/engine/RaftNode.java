@@ -44,6 +44,20 @@ public final class RaftNode {
     private record PendingInstallSnapshot(Snapshot snapshot, NodeId sender, long totalBytes, Term termAtReceipt) {
     }
 
+    private static final class PendingReadIndex {
+        final long requestId;
+        final long readIndex;
+        final long minAckSeq;
+        final Set<NodeId> ackedVoters = new HashSet<>();
+
+        PendingReadIndex(long requestId, long readIndex, long minAckSeq, NodeId self) {
+            this.requestId = requestId;
+            this.readIndex = readIndex;
+            this.minAckSeq = minAckSeq;
+            this.ackedVoters.add(self);
+        }
+    }
+
     private final NodeId nodeId;
     private final RaftConfig config;
     private final Clock clock;
@@ -73,6 +87,8 @@ public final class RaftNode {
     private final Set<NodeId> votesGranted = new HashSet<>();
     private final Set<NodeId> preVotesGranted = new HashSet<>();
     private final Map<Long, Long> pendingClientProposals = new HashMap<>();
+    private final List<PendingReadIndex> pendingReadIndices = new ArrayList<>();
+    private final Map<NodeId, Long> lastPeerAckMillis = new HashMap<>();
 
     // Follower chunked InstallSnapshot reassembly buffer.
     private long incomingSnapIndex = -1L;
@@ -82,7 +98,8 @@ public final class RaftNode {
     private long electionTimerId = 0L;
     private long heartbeatTimerId = 0L;
     private long checkQuorumTimerId = 0L;
-    private long lastLeaderHeardMillis = Long.MIN_VALUE / 4;
+    private long lastLeaderHeardMillis = -1L;
+    private long noopIndexOfCurrentTerm = 0L;
     private long nextAppendSeq = 1L;
 
     private long nextPersistId = 1L;
@@ -144,9 +161,7 @@ public final class RaftNode {
             case RaftEvent.TimerFired timer -> handleTimer(timer.timerType(), timer.timerId(), effects);
             case RaftEvent.PersistCompleted persist -> handlePersistCompleted(persist, effects);
             case RaftEvent.ClientPropose propose -> handleClientPropose(propose, effects);
-            case RaftEvent.ReadIndexRequest read ->
-                effects.add(new RaftEffect.CompleteClientRequest(
-                    read.requestId(), new ClientResult.NotLeader(leaderId)));
+            case RaftEvent.ReadIndexRequest read -> handleReadIndexRequest(read, effects);
             case RaftEvent.ConfigChangeRequest cfg ->
                 effects.add(new RaftEffect.CompleteClientRequest(
                     cfg.requestId(), new ClientResult.NotLeader(leaderId)));
@@ -275,7 +290,7 @@ public final class RaftNode {
                     scheduleElectionTimer(effects);
                     return;
                 }
-                if (config.preVoteEnabled() && role == Role.FOLLOWER) {
+                if (config.preVoteEnabled() && (role == Role.FOLLOWER || role == Role.PRE_CANDIDATE)) {
                     startPreVote(effects);
                 } else {
                     startElection(effects);
@@ -289,9 +304,69 @@ public final class RaftNode {
                 scheduleHeartbeatTimer(effects);
             }
             case CHECK_QUORUM -> {
-                // Implemented in Phase 9.
+                if (timerId != checkQuorumTimerId || role != Role.LEADER || !config.checkQuorumEnabled()) {
+                    return;
+                }
+                if (!hasActiveQuorum()) {
+                    stepDownWithoutTermBump(effects);
+                } else {
+                    scheduleCheckQuorumTimer(effects);
+                }
             }
         }
+    }
+
+    private void handleReadIndexRequest(RaftEvent.ReadIndexRequest read, List<RaftEffect> effects) {
+        if (role != Role.LEADER) {
+            effects.add(new RaftEffect.CompleteClientRequest(
+                read.requestId(), new ClientResult.NotLeader(leaderId)));
+            return;
+        }
+        if (!config.readIndexEnabled()) {
+            // Deliberately unsafe local read when ReadIndex is disabled (for testing stale reads).
+            effects.add(new RaftEffect.CompleteClientRequest(
+                read.requestId(), new ClientResult.Success(lastApplied, Bytes.EMPTY)));
+            return;
+        }
+        long requiredReadIdx = Math.max(commitIndex, noopIndexOfCurrentTerm);
+        long minAckSeq = nextAppendSeq;
+        PendingReadIndex pending = new PendingReadIndex(read.requestId(), requiredReadIdx, minAckSeq, nodeId);
+        if (clusterConfig.voters().size() == 1 && lastApplied >= requiredReadIdx) {
+            effects.add(new RaftEffect.CompleteClientRequest(
+                read.requestId(), new ClientResult.Success(requiredReadIdx, Bytes.EMPTY)));
+            return;
+        }
+        pendingReadIndices.add(pending);
+        replicateToAllPeers(effects);
+    }
+
+    private boolean hasActiveQuorum() {
+        long now = clock.nowMillis();
+        int active = 0;
+        for (NodeId voter : clusterConfig.voters()) {
+            if (voter.equals(nodeId)) {
+                active++;
+            } else {
+                long lastAck = lastPeerAckMillis.getOrDefault(voter, -1L);
+                if (lastAck >= 0 && (now - lastAck) <= config.electionTimeoutMaxMillis()) {
+                    active++;
+                }
+            }
+        }
+        return active >= clusterConfig.quorumSize();
+    }
+
+    private void stepDownWithoutTermBump(List<RaftEffect> effects) {
+        role = Role.FOLLOWER;
+        leaderId = null;
+        votesGranted.clear();
+        preVotesGranted.clear();
+        snapshotOffsetByPeer.clear();
+        effects.add(new RaftEffect.CancelTimer(TimerType.HEARTBEAT));
+        effects.add(new RaftEffect.CancelTimer(TimerType.CHECK_QUORUM));
+        failPendingProposals(effects);
+        failPendingReadIndices(effects);
+        scheduleElectionTimer(effects);
     }
 
     private void handleRpc(NodeId from, RaftMessage message, List<RaftEffect> effects) {
@@ -340,8 +415,8 @@ public final class RaftNode {
     }
 
     private void handlePreVoteRequest(NodeId from, RequestVoteRequest req, List<RaftEffect> effects) {
-        boolean recentlyHeardLeader =
-            (clock.nowMillis() - lastLeaderHeardMillis) < config.electionTimeoutMinMillis();
+        boolean recentlyHeardLeader = lastLeaderHeardMillis >= 0
+            && (clock.nowMillis() - lastLeaderHeardMillis) < config.electionTimeoutMinMillis();
         boolean upToDate = mutations.skipLogUpToDateCheck()
             || isCandidateLogUpToDate(req.lastLogIndex(), req.lastLogTerm());
         boolean termAcceptable = !req.term().isLessThan(currentTerm.next());
@@ -535,6 +610,10 @@ public final class RaftNode {
         if (!clusterConfig.contains(from)) {
             return;
         }
+        lastPeerAckMillis.put(from, clock.nowMillis());
+        if (clusterConfig.isVoter(from)) {
+            ackReadIndices(from, resp.sequenceId(), effects);
+        }
 
         if (resp.success()) {
             long prevMatch = matchIndex.getOrDefault(from, 0L);
@@ -663,6 +742,7 @@ public final class RaftNode {
         if (role != Role.LEADER || !resp.term().equals(currentTerm) || !clusterConfig.contains(from)) {
             return;
         }
+        lastPeerAckMillis.put(from, clock.nowMillis());
         if (latestSnapshot == null) {
             return;
         }
@@ -756,6 +836,7 @@ public final class RaftNode {
         long prevLastIdx = lastLogIndex();
         nextIndex.clear();
         matchIndex.clear();
+        lastPeerAckMillis.clear();
         for (NodeId peer : clusterConfig.allNodes()) {
             if (!peer.equals(nodeId)) {
                 nextIndex.put(peer, prevLastIdx + 1);
@@ -766,6 +847,7 @@ public final class RaftNode {
 
         // Append NOOP entry in currentTerm (§5.4.2, §8) to commit prior-term entries safely.
         long noopIdx = prevLastIdx + 1;
+        this.noopIndexOfCurrentTerm = noopIdx;
         LogEntry noop = new LogEntry(noopIdx, currentTerm, EntryType.NOOP, Bytes.EMPTY);
         log.add(noop);
         enqueueAppendEntries(0L, List.of(noop), noopIdx, effects);
@@ -776,6 +858,9 @@ public final class RaftNode {
 
         replicateToAllPeers(effects);
         scheduleHeartbeatTimer(effects);
+        if (config.checkQuorumEnabled()) {
+            scheduleCheckQuorumTimer(effects);
+        }
     }
 
     private void replicateToAllPeers(List<RaftEffect> effects) {
@@ -877,7 +962,46 @@ public final class RaftNode {
         }
         lastApplied = commitIndex;
         effects.add(new RaftEffect.ApplyEntries(toApply, reqMap));
+        tryCompletePendingReads(effects);
         maybeTriggerSnapshot(effects);
+    }
+
+    private void ackReadIndices(NodeId voter, long responseSeq, List<RaftEffect> effects) {
+        if (pendingReadIndices.isEmpty()) {
+            return;
+        }
+        for (PendingReadIndex p : pendingReadIndices) {
+            if (responseSeq >= p.minAckSeq) {
+                p.ackedVoters.add(voter);
+            }
+        }
+        tryCompletePendingReads(effects);
+    }
+
+    private void tryCompletePendingReads(List<RaftEffect> effects) {
+        if (pendingReadIndices.isEmpty() || role != Role.LEADER) {
+            return;
+        }
+        int quorum = clusterConfig.quorumSize();
+        var it = pendingReadIndices.iterator();
+        while (it.hasNext()) {
+            PendingReadIndex p = it.next();
+            if (p.ackedVoters.size() >= quorum && lastApplied >= p.readIndex) {
+                effects.add(new RaftEffect.CompleteClientRequest(
+                    p.requestId, new ClientResult.Success(p.readIndex, Bytes.EMPTY)));
+                it.remove();
+            }
+        }
+    }
+
+    private void failPendingReadIndices(List<RaftEffect> effects) {
+        if (pendingReadIndices.isEmpty()) {
+            return;
+        }
+        for (PendingReadIndex p : pendingReadIndices) {
+            effects.add(new RaftEffect.CompleteClientRequest(p.requestId, new ClientResult.NotLeader(null)));
+        }
+        pendingReadIndices.clear();
     }
 
     private void maybeTriggerSnapshot(List<RaftEffect> effects) {
@@ -901,6 +1025,7 @@ public final class RaftNode {
         effects.add(new RaftEffect.CancelTimer(TimerType.HEARTBEAT));
         effects.add(new RaftEffect.CancelTimer(TimerType.CHECK_QUORUM));
         failPendingProposals(effects);
+        failPendingReadIndices(effects);
         return enqueuePersistState(effects);
     }
 
@@ -1016,6 +1141,12 @@ public final class RaftNode {
         heartbeatTimerId++;
         effects.add(new RaftEffect.ScheduleTimer(
             TimerType.HEARTBEAT, heartbeatTimerId, config.heartbeatIntervalMillis()));
+    }
+
+    private void scheduleCheckQuorumTimer(List<RaftEffect> effects) {
+        checkQuorumTimerId++;
+        effects.add(new RaftEffect.ScheduleTimer(
+            TimerType.CHECK_QUORUM, checkQuorumTimerId, config.electionTimeoutMaxMillis()));
     }
 
     private long nextElectionTimeoutMillis() {

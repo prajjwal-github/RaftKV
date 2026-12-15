@@ -3,6 +3,8 @@ package io.raftkv.core.engine;
 import io.raftkv.core.api.Bytes;
 import io.raftkv.core.api.Clock;
 import io.raftkv.core.api.ClusterConfig;
+import io.raftkv.core.api.ClusterConfigCodec;
+import io.raftkv.core.api.ConfigChange;
 import io.raftkv.core.api.EntryType;
 import io.raftkv.core.api.LogEntry;
 import io.raftkv.core.api.NodeId;
@@ -77,7 +79,9 @@ public final class RaftNode {
     private Snapshot latestSnapshot;
     private boolean snapshotInProgress = false;
     private long durableLogIndex = 0L;
+    private ClusterConfig initialConfig;
     private ClusterConfig clusterConfig;
+    private long pendingConfigIndex = 0L;
     private final List<LogEntry> log = new ArrayList<>();
 
     private final Map<NodeId, Long> nextIndex = new HashMap<>();
@@ -119,7 +123,8 @@ public final class RaftNode {
         MutationConfig mutations) {
 
         this.nodeId = Objects.requireNonNull(nodeId, "nodeId must not be null");
-        this.clusterConfig = Objects.requireNonNull(initialConfig, "initialConfig must not be null");
+        this.initialConfig = Objects.requireNonNull(initialConfig, "initialConfig must not be null");
+        this.clusterConfig = initialConfig;
         Objects.requireNonNull(persistentState, "persistentState must not be null");
         this.currentTerm = persistentState.currentTerm();
         this.votedFor = persistentState.votedFor();
@@ -142,6 +147,7 @@ public final class RaftNode {
         if (persistedLog != null && !persistedLog.isEmpty()) {
             this.log.addAll(persistedLog);
             this.durableLogIndex = Math.max(this.durableLogIndex, this.log.get(this.log.size() - 1).index());
+            recomputeActiveConfigFromLog();
         }
     }
 
@@ -162,9 +168,7 @@ public final class RaftNode {
             case RaftEvent.PersistCompleted persist -> handlePersistCompleted(persist, effects);
             case RaftEvent.ClientPropose propose -> handleClientPropose(propose, effects);
             case RaftEvent.ReadIndexRequest read -> handleReadIndexRequest(read, effects);
-            case RaftEvent.ConfigChangeRequest cfg ->
-                effects.add(new RaftEffect.CompleteClientRequest(
-                    cfg.requestId(), new ClientResult.NotLeader(leaderId)));
+            case RaftEvent.ConfigChangeRequest cfg -> handleConfigChangeRequest(cfg, effects);
             case RaftEvent.SnapshotCreated created -> handleSnapshotCreated(created);
             case RaftEvent.SnapshotPersistCompleted snapPersist -> handleSnapshotPersistCompleted(snapPersist, effects);
         }
@@ -270,6 +274,84 @@ public final class RaftNode {
         LogEntry entry = new LogEntry(newIndex, currentTerm, EntryType.COMMAND, propose.command());
         log.add(entry);
         pendingClientProposals.put(newIndex, propose.requestId());
+
+        enqueueAppendEntries(0L, List.of(entry), newIndex, effects);
+        if (mutations.skipPersistBeforeRespond()) {
+            durableLogIndex = Math.max(durableLogIndex, newIndex);
+            matchIndex.put(nodeId, durableLogIndex);
+            advanceLeaderCommitIndex(effects);
+        }
+        replicateToAllPeers(effects);
+    }
+
+    /**
+     * Handles single-server cluster membership changes (Ongaro dissertation §4.1–§4.2).
+     *
+     * @see Raft paper §6
+     */
+    private void handleConfigChangeRequest(RaftEvent.ConfigChangeRequest req, List<RaftEffect> effects) {
+        if (role != Role.LEADER) {
+            effects.add(new RaftEffect.CompleteClientRequest(
+                req.requestId(), new ClientResult.NotLeader(leaderId)));
+            return;
+        }
+        if (commitIndex < noopIndexOfCurrentTerm) {
+            effects.add(new RaftEffect.CompleteClientRequest(
+                req.requestId(), new ClientResult.Rejected("Leader NOOP not committed yet")));
+            return;
+        }
+        if (pendingConfigIndex > commitIndex) {
+            effects.add(new RaftEffect.CompleteClientRequest(
+                req.requestId(), new ClientResult.Rejected("Another configuration change is in progress")));
+            return;
+        }
+
+        ClusterConfig nextConfig;
+        try {
+            nextConfig = switch (req.change()) {
+                case ConfigChange.AddLearner add -> clusterConfig.withAddedLearner(add.target());
+                case ConfigChange.PromoteVoter promote -> {
+                    if (!clusterConfig.isLearner(promote.target()) && !clusterConfig.isVoter(promote.target())) {
+                        throw new IllegalArgumentException("Server is not in cluster: " + promote.target());
+                    }
+                    yield clusterConfig.withPromotedVoter(promote.target());
+                }
+                case ConfigChange.AddVoter add -> {
+                    if (clusterConfig.isVoter(add.target())) {
+                        throw new IllegalArgumentException("Already a voter: " + add.target());
+                    }
+                    yield clusterConfig.withPromotedVoter(add.target());
+                }
+                case ConfigChange.RemoveServer rem -> {
+                    if (!clusterConfig.contains(rem.target())) {
+                        throw new IllegalArgumentException("Server not in cluster: " + rem.target());
+                    }
+                    yield clusterConfig.withRemoved(rem.target());
+                }
+            };
+        } catch (IllegalArgumentException e) {
+            effects.add(new RaftEffect.CompleteClientRequest(
+                req.requestId(), new ClientResult.Rejected(e.getMessage())));
+            return;
+        }
+
+        long newIndex = lastLogIndex() + 1;
+        LogEntry entry = new LogEntry(newIndex, currentTerm, EntryType.CONFIGURATION,
+            ClusterConfigCodec.encode(nextConfig));
+        log.add(entry);
+        clusterConfig = nextConfig;
+        pendingConfigIndex = newIndex;
+        pendingClientProposals.put(newIndex, req.requestId());
+
+        NodeId target = req.change().target();
+        if (clusterConfig.contains(target) && !target.equals(nodeId)) {
+            nextIndex.putIfAbsent(target, newIndex);
+            matchIndex.putIfAbsent(target, 0L);
+        } else if (!clusterConfig.contains(target)) {
+            nextIndex.remove(target);
+            matchIndex.remove(target);
+            snapshotOffsetByPeer.remove(target);
+        }
 
         enqueueAppendEntries(0L, List.of(entry), newIndex, effects);
         if (mutations.skipPersistBeforeRespond()) {
@@ -564,6 +646,7 @@ public final class RaftNode {
                     log.addAll(toAppend);
                 }
             }
+            recomputeActiveConfigFromLog();
         }
 
         long logPersistId = 0L;
@@ -963,6 +1046,10 @@ public final class RaftNode {
         lastApplied = commitIndex;
         effects.add(new RaftEffect.ApplyEntries(toApply, reqMap));
         tryCompletePendingReads(effects);
+        if (role == Role.LEADER && !clusterConfig.isVoter(nodeId) && commitIndex >= pendingConfigIndex) {
+            // Leader removed itself from the voting set: step down once the removal entry commits (§6).
+            stepDownWithoutTermBump(effects);
+        }
         maybeTriggerSnapshot(effects);
     }
 
@@ -1099,6 +1186,25 @@ public final class RaftNode {
         int offset = (int) (fromIndex - snapshotIndex - 1);
         if (offset >= 0 && offset < log.size()) {
             log.subList(offset, log.size()).clear();
+        }
+        recomputeActiveConfigFromLog();
+    }
+
+    private void recomputeActiveConfigFromLog() {
+        ClusterConfig base = latestSnapshot != null ? latestSnapshot.lastIncludedConfig() : initialConfig;
+        ClusterConfig active = base;
+        long activeConfigIdx = snapshotIndex;
+        for (LogEntry e : log) {
+            if (e.type() == EntryType.CONFIGURATION) {
+                active = ClusterConfigCodec.decode(e.data());
+                activeConfigIdx = e.index();
+            }
+        }
+        this.clusterConfig = active;
+        if (activeConfigIdx <= commitIndex) {
+            this.pendingConfigIndex = 0L;
+        } else {
+            this.pendingConfigIndex = activeConfigIdx;
         }
     }
 

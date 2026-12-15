@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import io.grpc.stub.StreamObserver;
 import io.raftkv.core.api.Bytes;
 import io.raftkv.core.api.Clock;
+import io.raftkv.core.api.ConfigChange;
 import io.raftkv.core.api.EntryType;
 import io.raftkv.core.api.NodeId;
 import io.raftkv.core.api.RandomSource;
@@ -56,6 +57,7 @@ public final class RaftServerNode implements AutoCloseable {
     private final KvStateMachine stateMachine;
     private final RaftNode raftNode;
     private final GrpcTransport transport;
+    private final RaftMetrics metrics;
     private final Map<NodeId, PeerAddress> peerDirectory = new ConcurrentHashMap<>();
 
     private final ExecutorService eventLoop;
@@ -117,6 +119,7 @@ public final class RaftServerNode implements AutoCloseable {
             (from, msg) -> enqueueEvent(new RaftEvent.RpcReceived(from, msg)),
             List.of(new KvServiceImpl())
         );
+        this.metrics = new RaftMetrics(config.nodeId(), config.metricsPort());
     }
 
     public void start() {
@@ -135,6 +138,24 @@ public final class RaftServerNode implements AutoCloseable {
     public void updatePeerAddress(NodeId peerId, PeerAddress address) {
         peerDirectory.put(peerId, address);
         transport.putPeer(peerId, address);
+    }
+
+    public RaftMetrics metrics() {
+        return metrics;
+    }
+
+    public CompletableFuture<ClientResult> submitConfigChange(ConfigChange change, PeerAddress targetAddress) {
+        if (closed) {
+            return CompletableFuture.completedFuture(new ClientResult.Rejected("Server closed"));
+        }
+        if (targetAddress != null) {
+            updatePeerAddress(change.target(), targetAddress);
+        }
+        long reqId = nextRequestId.getAndIncrement();
+        CompletableFuture<ClientResult> fut = new CompletableFuture<>();
+        pendingRequests.put(reqId, fut);
+        enqueueEvent(new RaftEvent.ConfigChangeRequest(reqId, change));
+        return fut;
     }
 
     public RaftVolatileState inspectState() {
@@ -166,6 +187,7 @@ public final class RaftServerNode implements AutoCloseable {
         eventLoop.execute(() -> {
             if (!closed) {
                 processEffects(raftNode.handle(event));
+                metrics.updateState(raftNode.inspect());
             }
         });
     }
@@ -177,21 +199,27 @@ public final class RaftServerNode implements AutoCloseable {
             }
             switch (effect) {
                 case RaftEffect.PersistState p -> diskExecutor.execute(() -> {
+                    long startNanos = System.nanoTime();
                     try {
                         storage.saveMetadata(p.currentTerm(), p.votedFor());
                         enqueueEvent(new RaftEvent.PersistCompleted(p.persistId(), true));
                     } catch (RuntimeException e) {
                         log.error("Metadata persistence failed on {}", config.nodeId(), e);
                         enqueueEvent(new RaftEvent.PersistCompleted(p.persistId(), false));
+                    } finally {
+                        metrics.recordFsyncNanos(System.nanoTime() - startNanos);
                     }
                 });
                 case RaftEffect.AppendLogEntries a -> diskExecutor.execute(() -> {
+                    long startNanos = System.nanoTime();
                     try {
                         storage.truncateAndAppend(a.truncateFromIndex(), a.entries());
                         enqueueEvent(new RaftEvent.PersistCompleted(a.persistId(), true));
                     } catch (RuntimeException e) {
                         log.error("WAL persistence failed on {}", config.nodeId(), e);
                         enqueueEvent(new RaftEvent.PersistCompleted(a.persistId(), false));
+                    } finally {
+                        metrics.recordFsyncNanos(System.nanoTime() - startNanos);
                     }
                 });
                 case RaftEffect.TakeSnapshot take -> {
@@ -292,14 +320,17 @@ public final class RaftServerNode implements AutoCloseable {
         }
         transport.close();
         storage.close();
+        metrics.close();
     }
 
     private final class KvServiceImpl extends KvServiceGrpc.KvServiceImplBase {
 
         @Override
         public void execute(KvRequestProto request, StreamObserver<KvReplyProto> responseObserver) {
+            long rpcStartNanos = System.nanoTime();
             KvCommand cmd = toCommand(request);
             submitCommand(cmd).orTimeout(5, TimeUnit.SECONDS).whenComplete((res, err) -> {
+                metrics.recordRpcNanos(System.nanoTime() - rpcStartNanos);
                 if (err != null) {
                     responseObserver.onNext(KvReplyProto.newBuilder()
                         .setOk(false)
@@ -340,11 +371,45 @@ public final class RaftServerNode implements AutoCloseable {
 
         @Override
         public void changeConfig(ConfigChangeProto request, StreamObserver<ConfigChangeReplyProto> responseObserver) {
-            responseObserver.onNext(ConfigChangeReplyProto.newBuilder()
-                .setOk(false)
-                .setError("Dynamic config change implemented in Phase 10")
-                .build());
-            responseObserver.onCompleted();
+            NodeId target = new NodeId(request.getTargetNodeId());
+            ConfigChange change = switch (request.getType()) {
+                case CC_ADD_LEARNER -> new ConfigChange.AddLearner(target);
+                case CC_PROMOTE_VOTER -> new ConfigChange.PromoteVoter(target);
+                case CC_ADD_VOTER -> new ConfigChange.AddVoter(target);
+                case CC_REMOVE_SERVER -> new ConfigChange.RemoveServer(target);
+                case UNRECOGNIZED -> throw new IllegalArgumentException("Unknown config change type");
+            };
+            PeerAddress addr = request.getTargetAddress().isBlank()
+                ? null
+                : PeerAddress.parse(request.getTargetAddress());
+            submitConfigChange(change, addr).orTimeout(5, TimeUnit.SECONDS).whenComplete((res, err) -> {
+                if (err != null) {
+                    responseObserver.onNext(ConfigChangeReplyProto.newBuilder()
+                        .setOk(false)
+                        .setError(err.getMessage() == null ? "timeout" : err.getMessage())
+                        .build());
+                    responseObserver.onCompleted();
+                    return;
+                }
+                switch (res) {
+                    case ClientResult.Success ignored -> responseObserver.onNext(
+                        ConfigChangeReplyProto.newBuilder().setOk(true).build());
+                    case ClientResult.NotLeader nl -> {
+                        ConfigChangeReplyProto.Builder b = ConfigChangeReplyProto.newBuilder().setNotLeader(true);
+                        if (nl.leaderHint() != null) {
+                            b.setLeaderId(nl.leaderHint().id());
+                            PeerAddress lAddr = peerDirectory.get(nl.leaderHint());
+                            if (lAddr != null) {
+                                b.setLeaderAddress(lAddr.toString());
+                            }
+                        }
+                        responseObserver.onNext(b.build());
+                    }
+                    case ClientResult.Rejected rej -> responseObserver.onNext(
+                        ConfigChangeReplyProto.newBuilder().setOk(false).setError(rej.reason()).build());
+                }
+                responseObserver.onCompleted();
+            });
         }
 
         @Override

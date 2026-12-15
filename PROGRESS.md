@@ -60,7 +60,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - Client session deduplication `(clientId, sequenceNumber)` persisted inside snapshots
   - DoD: stale-read test fails without ReadIndex and passes with it; partitioned node does not disrupt leader; isolated leader steps down; duplicate PUT/CAS applies once
 
-- [ ] **Phase 10: Membership, benchmarks, observability, docs, CI**
+- [x] **Phase 10: Membership, benchmarks, observability, docs, CI**
   - Single-server membership add/remove (non-voting learner catch-up, one uncommitted change at a time, leader self-removal stepdown)
   - Micrometer + Prometheus metrics (term, role, commitIndex, applyLag, elections, fsync latency, RPC latency)
   - JMH microbenchmarks + macro load generator

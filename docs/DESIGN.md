@@ -263,9 +263,12 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
    - *Alternative*: Keeping a separate session log in `raft-core`.
    - *Why*: Every replica executes deterministic log replay and snapshot restore through the same `StateMachine`, ensuring identical deduplication outcomes after leader changes and snapshot restores without coupling `raft-core` to client RPC semantics.
 
-## 5. Code-to-Paper Mapping
+6. **ReadIndex Linearizable Reads vs. Leader Leases**:
+   - *Chosen*: Heartbeat-confirmed `ReadIndex` (§8 / Ongaro dissertation §6.4), plus optional `GET`-through-log fallback when `readIndexEnabled=false`? (Note: in `RaftServerNode`, disabling `readIndexEnabled` routes `GET` through `ClientPropose`, whereas inside `RaftNode` `readIndexEnabled=false` models unsafe local reads for stale-read testing.)
+   - *Alternative*: Time-bounded **Leader Leases** (allowing the leader to serve local reads without a heartbeat round-trip for a lease interval `< electionTimeoutMin`).
+   - *Why*: Leader leases depend on bounded physical clock drift between servers (violated by VM pauses, GC stop-the-world pauses, or NTP jumps, which break linearizability with stale reads). `ReadIndex` trades one RTT of heartbeat confirmation for linearizability independent of physical clock skew.
 
-*(Populated incrementally as Phases 2–10 are implemented.)*
+## 5. Code-to-Paper Mapping
 
 | Paper Section / Figure 2 Rule | Class#Method | Notes |
 |---|---|---|
@@ -288,20 +291,19 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
 | §8 Linearizable reads (ReadIndex) | `RaftNode#handleReadIndexRequest`, `RaftNode#ackReadIndices` | NOOP commit barrier + heartbeat quorum confirmation |
 | Ongaro §9.6 Pre-Vote & §6.2 CheckQuorum | `RaftNode#startPreVote`, `RaftNode#hasActiveQuorum` | Prevents partitioned term inflation & steps down isolated leaders |
 | §8 Idempotent client sessions | `KvStateMachine#apply`, `KvStateMachine#snapshot` | `(clientId, sequenceNumber)` dedup table persisted in snapshots |
+| §6, Ongaro §4.1–§4.2 Single-server membership | `RaftNode#handleConfigChangeRequest`, `ClusterConfigCodec` | Learner catch-up, one uncommitted change at a time, self-removal stepdown |
 
 ## 6. Common Raft Pitfalls Checklist
 
-*(Each item will be explicitly linked to implementation and regression/simulation tests as reached.)*
-
-1. Committing entries from previous terms by counting replicas (Figure 8) — Phase 3
-2. Not persisting `votedFor`/term before replying — Phase 2 & 4
-3. Resetting election timer on *every* `AppendEntries`, including stale-term ones — Phase 2 & 3
-4. Truncating the log on a matching-but-longer `AppendEntries` (only truncate on conflict) — Phase 3
-5. Handling reordered/duplicated `AppendEntries` incorrectly (idempotence) — Phase 3 & 6
-6. `matchIndex` vs `nextIndex` confusion; responses from old terms/old requests — Phase 3
-7. Leader serving reads without confirming leadership (stale reads) — Phase 9
-8. Applying an entry twice after crash (`lastApplied` recovery) / non-deterministic state machine — Phase 3, 4, 8
-9. Disruptive servers after partitions (`PreVote` / `CheckQuorum`) — Phase 9
-10. Config-change safety: only one uncommitted change at a time; leader not counting itself after removal — Phase 10
-11. Snapshot installing over a log with newer entries; off-by-one in `lastIncludedIndex` — Phase 8
-12. Client retries causing duplicate writes — Phase 5 & 9
+1. **Committing entries from previous terms by counting replicas (Figure 8)** — Enforced in `RaftNode#advanceLeaderCommitIndex` (`entryTerm.equals(currentTerm)` + NOOP on election). Verified by `LogReplicationTest#leader_commitsOnlyCurrentTermEntriesAndNotOldTermByCounting_sec5_4_2_Figure8`, `ReplicationSimulationTest#figure8ScenarioConvergesSafelyWithoutCommittingOldTermByCount`, and `MutationSimulationTest#mutation_commitOldTermEntriesByCount_isCaughtByInvariantChecker`.
+2. **Not persisting `votedFor`/term before replying** — Enforced via `pendingEffectsByPersistId` in `RaftNode#emitOrDeferAfterPersist` + `MetadataStore#save`. Verified by `LeaderElectionTest#requestVote_grantsVoteAndPersistsBeforeResponding_fig2_RV2`, `FileStorageCrashTest#metadata_survivesCrashAtEveryByteBoundaryDuringTempWrite`, and `MutationSimulationTest#mutation_skipPersistBeforeRespond_isCaughtByElectionSafety`.
+3. **Resetting election timer on every `AppendEntries`, including stale-term ones** — `RaftNode#handleAppendEntriesRequest` rejects `req.term().isLessThan(currentTerm)` before touching timers. Verified by `LeaderElectionTest#follower_doesNotResetElectionTimerOnStaleAppendEntries_sec5_2` and `MutationSimulationTest#mutation_resetElectionTimerOnStaleAppendEntries_disruptsLivenessUnderStaleLeader`.
+4. **Truncating the log on a matching-but-longer `AppendEntries`** — `RaftNode#handleAppendEntriesRequest` scans overlapping entries and truncates only at a term mismatch. Verified by `LogReplicationTest#appendEntries_doesNotTruncateMatchingLongerLogOnStaleShorterRpc_fig2_AE3` and `MutationSimulationTest#mutation_truncateOnMatchingLongerAppendEntries_isCaughtByInvariantChecker`.
+5. **Handling reordered/duplicated `AppendEntries` incorrectly (idempotence)** — Covered by overlap scan in `RaftNode#handleAppendEntriesRequest` and hostile-network simulation (`drop`/`duplicate`/`reorder`). Verified by `ScaleSimulationTest` (2,000 seeds).
+6. **`matchIndex` vs `nextIndex` confusion; stale-term responses** — `RaftNode#handleAppendEntriesResponse` checks `role == LEADER && resp.term().equals(currentTerm)` and advances `matchIndex`/`nextIndex` monotonically with `Math.max`. Verified by `LogReplicationTest#leader_ignoresStaleTermAppendEntriesResponse_pitfall6`.
+7. **Leader serving reads without confirming leadership (stale reads)** — `RaftNode#handleReadIndexRequest` confirms quorum via heartbeat sequence barrier and NOOP commit. Verified by `Phase9ExtensionsTest#staleReadFailsWithoutReadIndexAndPassesWithReadIndex`.
+8. **Applying an entry twice after crash (`lastApplied` recovery) / non-deterministic state machine** — `RaftNode` initializes `lastApplied = snapshotIndex`, wipes volatile `StateMachine` on restart, and `KvStateMachine#apply` enforces strict monotonic indices (`TreeMap` state). Verified by `KvStateMachineTest` and `ScaleSimulationTest`.
+9. **Disruptive servers after partitions (`PreVote` / `CheckQuorum`)** — Implemented in `RaftNode#startPreVote` and `RaftNode#hasActiveQuorum`. Verified by `Phase9ExtensionsTest#preVotePreventsPartitionedNodeFromDisruptingStableLeader` and `#checkQuorumCausesIsolatedLeaderToStepDown`.
+10. **Config-change safety (one uncommitted change at a time; leader self-removal)** — Implemented in `RaftNode#handleConfigChangeRequest` and `applyCommittedEntries` self-removal stepdown. Verified by `MembershipTest` and `MembershipSimulationTest`.
+11. **Snapshot installing over a log with newer entries; off-by-one in `lastIncludedIndex`** — `RaftNode#handleInstallSnapshotRequest` ignores `lastIncludedIndex <= snapshotIndex || lastIncludedIndex <= commitIndex` and retains matching suffixes. Verified by `SnapshotTest#installSnapshot_ignoresObsoleteSnapshotBelowCommitOrSnapshotIndex_pitfall11` and `SnapshotSimulationTest`.
+12. **Client retries causing duplicate writes** — `RaftKvClient` reuses `(clientId, sequenceNumber)` across retries, and `KvStateMachine` deduplicates and persists sessions in snapshots. Verified by `Phase9ExtensionsTest#duplicateRetriedCasAppliesExactlyOnceEvenAcrossSnapshotAndRestart`.

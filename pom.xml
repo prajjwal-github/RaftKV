@@ -236,7 +236,7 @@
                         <consoleOutput>true</consoleOutput>
                         <failsOnError>true</failsOnError>
                         <includeTestSourceDirectory>true</includeTestSourceDirectory>
-                        <excludes>io/raftkv/proto/**</excludes>
+                        <excludes>io/raftkv/proto/**,io/raftkv/bench/jmh_generated/**,org/openjdk/jmh/**</excludes>
                     </configuration>
                 </plugin>
             </plugins>

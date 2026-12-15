@@ -125,6 +125,10 @@ public final class DeterministicSimulator {
     private final TraceRecorder trace;
     private final SimulatedNetwork network;
     private final Map<NodeId, SimNode> nodes = new TreeMap<>();
+    private final ClusterConfig initialConfig;
+    private final RaftConfig raftConfig;
+    private final MutationConfig mutations;
+    private final Supplier<StateMachine> stateMachineFactory;
     private final Map<Long, Consumer<ClientResult>> clientCallbacks = new HashMap<>();
     private final Map<Long, String> pendingReadKeys = new HashMap<>();
     private long nextRequestId = 1L;
@@ -160,6 +164,10 @@ public final class DeterministicSimulator {
         this.masterRandom = new SeededRandom(seed);
         this.scheduler = new EventScheduler();
         this.trace = new TraceRecorder(traceEnabled);
+        this.initialConfig = initialConfig;
+        this.raftConfig = raftConfig;
+        this.mutations = mutations;
+        this.stateMachineFactory = stateMachineFactory;
         this.network = new SimulatedNetwork(
             clock, scheduler, masterRandom.derive("network"), faultConfig, trace);
 
@@ -215,6 +223,27 @@ public final class DeterministicSimulator {
 
     public SimNode node(NodeId id) {
         return nodes.get(id);
+    }
+
+    /** Boots and registers a new cluster member dynamically (e.g. before AddLearner). */
+    public SimNode addNode(NodeId id) {
+        if (nodes.containsKey(id)) {
+            return nodes.get(id);
+        }
+        SimNode simNode = new SimNode(
+            id,
+            initialConfig,
+            new InMemoryStorage(),
+            stateMachineFactory,
+            raftConfig,
+            clock,
+            masterRandom.derive("node:" + id.id()),
+            mutations
+        );
+        nodes.put(id, simNode);
+        trace.record(clock.nowMillis(), 0, "NODE_ADD", id.id());
+        processEffects(simNode, simNode.raftNode.start());
+        return simNode;
     }
 
     public void start() {

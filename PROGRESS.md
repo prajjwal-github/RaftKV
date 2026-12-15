@@ -15,7 +15,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - Explicit persist-before-respond gate for `currentTerm` and `votedFor`
   - DoD: unit tests per Figure 2 rule; simulation across 200 seeds for 3- and 5-node clusters + re-election after leader isolation
 
-- [ ] **Phase 3: Log replication, commit, KV state machine**
+- [x] **Phase 3: Log replication, commit, KV state machine**
   - `AppendEntries` consistency check, conflict truncation, fast backtracking (`conflictTerm` / `conflictIndex`)
   - Current-term-only commit advancement (paper §5.4.2, Figure 8)
   - Apply loop and deterministic `KvStateMachine` (`GET`, `PUT`, `DELETE`, `CAS`)

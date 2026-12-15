@@ -7,6 +7,7 @@ import io.raftkv.core.api.Term;
 import io.raftkv.core.message.RaftMessage;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -50,10 +51,16 @@ public sealed interface RaftEffect permits
         }
     }
 
-    record ApplyEntries(List<LogEntry> entries) implements RaftEffect {
+    record ApplyEntries(List<LogEntry> entries, Map<Long, Long> requestIdsByIndex) implements RaftEffect {
         public ApplyEntries {
             Objects.requireNonNull(entries, "entries must not be null");
+            Objects.requireNonNull(requestIdsByIndex, "requestIdsByIndex must not be null");
             entries = List.copyOf(entries);
+            requestIdsByIndex = Map.copyOf(requestIdsByIndex);
+        }
+
+        public ApplyEntries(List<LogEntry> entries) {
+            this(entries, Map.of());
         }
     }
 

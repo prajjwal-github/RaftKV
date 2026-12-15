@@ -25,6 +25,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Deterministic, single-threaded virtual-time Raft cluster simulator.
@@ -130,11 +131,23 @@ public final class DeterministicSimulator {
         NetworkFaultConfig faultConfig,
         MutationConfig mutations,
         boolean traceEnabled) {
+        this(seed, initialConfig, raftConfig, faultConfig, mutations, traceEnabled, () -> null);
+    }
+
+    public DeterministicSimulator(
+        long seed,
+        ClusterConfig initialConfig,
+        RaftConfig raftConfig,
+        NetworkFaultConfig faultConfig,
+        MutationConfig mutations,
+        boolean traceEnabled,
+        Supplier<StateMachine> stateMachineFactory) {
 
         Objects.requireNonNull(initialConfig, "initialConfig must not be null");
         Objects.requireNonNull(raftConfig, "raftConfig must not be null");
         Objects.requireNonNull(faultConfig, "faultConfig must not be null");
         Objects.requireNonNull(mutations, "mutations must not be null");
+        Objects.requireNonNull(stateMachineFactory, "stateMachineFactory must not be null");
 
         this.clock = new VirtualClock(0L);
         this.masterRandom = new SeededRandom(seed);
@@ -148,7 +161,7 @@ public final class DeterministicSimulator {
                 id,
                 initialConfig,
                 new InMemoryStorage(),
-                null,
+                stateMachineFactory.get(),
                 raftConfig,
                 clock,
                 masterRandom.derive("node:" + id.id()),
@@ -349,10 +362,16 @@ public final class DeterministicSimulator {
                     });
                 }
                 case RaftEffect.ApplyEntries apply -> {
-                    if (node.stateMachine != null) {
-                        for (var entry : apply.entries()) {
-                            if (entry.type() == io.raftkv.core.api.EntryType.COMMAND) {
-                                node.stateMachine.apply(entry.index(), entry.data());
+                    for (var entry : apply.entries()) {
+                        Bytes result = Bytes.EMPTY;
+                        if (entry.type() == io.raftkv.core.api.EntryType.COMMAND && node.stateMachine != null) {
+                            result = node.stateMachine.apply(entry.index(), entry.data());
+                        }
+                        Long reqId = apply.requestIdsByIndex().get(entry.index());
+                        if (reqId != null) {
+                            Consumer<ClientResult> cb = clientCallbacks.remove(reqId);
+                            if (cb != null) {
+                                cb.accept(new ClientResult.Success(entry.index(), result));
                             }
                         }
                     }

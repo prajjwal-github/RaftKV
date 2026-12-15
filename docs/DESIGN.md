@@ -274,6 +274,10 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
 | §5.2 Leader election & randomized timeouts | `RaftNode#startElection`, `RaftNode#scheduleElectionTimer` | Pre-Vote optional (§9.6), voter-only election initiation |
 | §5.2 RequestVote receiver (Fig. 2 RV1–RV2) | `RaftNode#handleRequestVoteRequest` | Persists `currentTerm` & `votedFor` before emitting response |
 | §5.4.1 Up-to-date log election restriction | `RaftNode#isCandidateLogUpToDate` | Compares last log term, then last log index |
+| §5.3 AppendEntries receiver (Fig. 2 AE1–AE5) | `RaftNode#handleAppendEntriesRequest` | Conflict-only truncation, idempotent overlap, fast backtracking |
+| §5.3 Fast backtracking & leader replication | `RaftNode#handleAppendEntriesResponse`, `RaftNode#sendAppendEntriesToPeer` | Uses `(conflictTerm, conflictIndex)` hints |
+| §5.4.2 Current-term-only commit & Figure 8 | `RaftNode#advanceLeaderCommitIndex`, `RaftNode#becomeLeader` | NOOP entry on election + current-term commit check |
+| §5.3 State machine apply & KV ops | `KvStateMachine#apply`, `KvCommand`, `KvResponse` | Deterministic `GET`/`PUT`/`DELETE`/`CAS` + monotonic index check |
 
 ## 6. Common Raft Pitfalls Checklist
 

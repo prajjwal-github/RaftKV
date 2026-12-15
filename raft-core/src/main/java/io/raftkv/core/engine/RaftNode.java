@@ -1,7 +1,9 @@
 package io.raftkv.core.engine;
 
+import io.raftkv.core.api.Bytes;
 import io.raftkv.core.api.Clock;
 import io.raftkv.core.api.ClusterConfig;
+import io.raftkv.core.api.EntryType;
 import io.raftkv.core.api.LogEntry;
 import io.raftkv.core.api.NodeId;
 import io.raftkv.core.api.PersistentState;
@@ -49,9 +51,11 @@ public final class RaftNode {
     private NodeId leaderId;
 
     private long commitIndex = 0L;
+    private long pendingFollowerCommitIndex = 0L;
     private long lastApplied = 0L;
     private long snapshotIndex = 0L;
     private Term snapshotTerm = Term.ZERO;
+    private long durableLogIndex = 0L;
     private ClusterConfig clusterConfig;
     private final List<LogEntry> log = new ArrayList<>();
 
@@ -60,6 +64,7 @@ public final class RaftNode {
 
     private final Set<NodeId> votesGranted = new HashSet<>();
     private final Set<NodeId> preVotesGranted = new HashSet<>();
+    private final Map<Long, Long> pendingClientProposals = new HashMap<>();
 
     private long electionTimerId = 0L;
     private long heartbeatTimerId = 0L;
@@ -69,6 +74,7 @@ public final class RaftNode {
 
     private long nextPersistId = 1L;
     private final Map<Long, List<RaftEffect>> pendingEffectsByPersistId = new LinkedHashMap<>();
+    private final Map<Long, Long> persistedLogEndByPersistId = new HashMap<>();
 
     public RaftNode(
         NodeId nodeId,
@@ -97,10 +103,13 @@ public final class RaftNode {
             this.snapshotTerm = snap.lastIncludedTerm();
             this.clusterConfig = snap.lastIncludedConfig();
             this.commitIndex = snap.lastIncludedIndex();
+            this.pendingFollowerCommitIndex = snap.lastIncludedIndex();
             this.lastApplied = snap.lastIncludedIndex();
+            this.durableLogIndex = snap.lastIncludedIndex();
         }
-        if (persistedLog != null) {
+        if (persistedLog != null && !persistedLog.isEmpty()) {
             this.log.addAll(persistedLog);
+            this.durableLogIndex = Math.max(this.durableLogIndex, this.log.get(this.log.size() - 1).index());
         }
     }
 
@@ -119,9 +128,7 @@ public final class RaftNode {
             case RaftEvent.RpcReceived rpc -> handleRpc(rpc.from(), rpc.message(), effects);
             case RaftEvent.TimerFired timer -> handleTimer(timer.timerType(), timer.timerId(), effects);
             case RaftEvent.PersistCompleted persist -> handlePersistCompleted(persist, effects);
-            case RaftEvent.ClientPropose propose ->
-                effects.add(new RaftEffect.CompleteClientRequest(
-                    propose.requestId(), new ClientResult.NotLeader(leaderId)));
+            case RaftEvent.ClientPropose propose -> handleClientPropose(propose, effects);
             case RaftEvent.ReadIndexRequest read ->
                 effects.add(new RaftEffect.CompleteClientRequest(
                     read.requestId(), new ClientResult.NotLeader(leaderId)));
@@ -136,14 +143,46 @@ public final class RaftNode {
     }
 
     private void handlePersistCompleted(RaftEvent.PersistCompleted persist, List<RaftEffect> effects) {
+        long pid = persist.persistId();
+        Long logEnd = persistedLogEndByPersistId.remove(pid);
+        List<RaftEffect> released = pendingEffectsByPersistId.remove(pid);
         if (!persist.success()) {
-            pendingEffectsByPersistId.remove(persist.persistId());
             return;
         }
-        List<RaftEffect> released = pendingEffectsByPersistId.remove(persist.persistId());
         if (released != null) {
             effects.addAll(released);
         }
+        if (logEnd != null) {
+            durableLogIndex = Math.max(durableLogIndex, logEnd);
+            if (role == Role.LEADER) {
+                matchIndex.put(nodeId, durableLogIndex);
+                advanceLeaderCommitIndex(effects);
+            } else {
+                advanceFollowerCommitAndApply(effects);
+            }
+        } else if (role != Role.LEADER) {
+            advanceFollowerCommitAndApply(effects);
+        }
+    }
+
+    private void handleClientPropose(RaftEvent.ClientPropose propose, List<RaftEffect> effects) {
+        if (role != Role.LEADER) {
+            effects.add(new RaftEffect.CompleteClientRequest(
+                propose.requestId(), new ClientResult.NotLeader(leaderId)));
+            return;
+        }
+        long newIndex = lastLogIndex() + 1;
+        LogEntry entry = new LogEntry(newIndex, currentTerm, EntryType.COMMAND, propose.command());
+        log.add(entry);
+        pendingClientProposals.put(newIndex, propose.requestId());
+
+        enqueueAppendEntries(0L, List.of(entry), newIndex, effects);
+        if (mutations.skipPersistBeforeRespond()) {
+            durableLogIndex = Math.max(durableLogIndex, newIndex);
+            matchIndex.put(nodeId, durableLogIndex);
+            advanceLeaderCommitIndex(effects);
+        }
+        replicateToAllPeers(effects);
     }
 
     private void handleTimer(TimerType timerType, long timerId, List<RaftEffect> effects) {
@@ -153,7 +192,6 @@ public final class RaftNode {
                     return;
                 }
                 if (!clusterConfig.isVoter(nodeId)) {
-                    // Non-voting learners never initiate elections (Ongaro §4.2.1).
                     scheduleElectionTimer(effects);
                     return;
                 }
@@ -167,7 +205,7 @@ public final class RaftNode {
                 if (timerId != heartbeatTimerId || role != Role.LEADER) {
                     return;
                 }
-                sendHeartbeats(effects);
+                replicateToAllPeers(effects);
                 scheduleHeartbeatTimer(effects);
             }
             case CHECK_QUORUM -> {
@@ -216,7 +254,6 @@ public final class RaftNode {
             if (canVoteForCandidate && upToDate) {
                 grant = true;
                 votedFor = req.candidateId();
-                // Figure 2 (Followers §5.2): reset election timer when granting vote.
                 scheduleElectionTimer(effects);
                 persistId = enqueuePersistState(effects);
             }
@@ -227,7 +264,6 @@ public final class RaftNode {
     }
 
     private void handlePreVoteRequest(NodeId from, RequestVoteRequest req, List<RaftEffect> effects) {
-        // Pre-Vote uses prospective term (candidate's currentTerm + 1) and never mutates receiver term/vote.
         boolean recentlyHeardLeader =
             (clock.nowMillis() - lastLeaderHeardMillis) < config.electionTimeoutMinMillis();
         boolean upToDate = mutations.skipLogUpToDateCheck()
@@ -279,13 +315,12 @@ public final class RaftNode {
     }
 
     /**
-     * Handles incoming AppendEntries RPC (leader heartbeat & term/stepdown rules in Phase 2;
-     * log replication added in Phase 3).
+     * Handles incoming AppendEntries RPC: term check, consistency check with fast backtracking,
+     * conflict truncation, entry append, and commitIndex advancement.
      *
-     * @see Raft paper Figure 2 (AppendEntries receiver impl. #1, Rules for Servers)
+     * @see Raft paper Figure 2 (AppendEntries receiver impl. #1-#5), §5.3
      */
     private void handleAppendEntriesRequest(NodeId from, AppendEntriesRequest req, List<RaftEffect> effects) {
-        long persistId = 0L;
         if (req.term().isLessThan(currentTerm)) {
             if (mutations.resetElectionTimerOnStaleAppendEntries()) {
                 scheduleElectionTimer(effects);
@@ -296,8 +331,9 @@ public final class RaftNode {
             return;
         }
 
+        long metaPersistId = 0L;
         if (req.term().isGreaterThan(currentTerm)) {
-            persistId = stepDownToFollower(req.term(), null, effects);
+            metaPersistId = stepDownToFollower(req.term(), null, effects);
         } else if (role != Role.FOLLOWER) {
             role = Role.FOLLOWER;
             votesGranted.clear();
@@ -310,15 +346,152 @@ public final class RaftNode {
         lastLeaderHeardMillis = clock.nowMillis();
         scheduleElectionTimer(effects);
 
-        AppendEntriesResponse response = new AppendEntriesResponse(
-            currentTerm, true, lastLogIndex(), 0L, null, req.sequenceId());
-        emitOrDeferAfterPersist(persistId, new RaftEffect.SendMessage(from, response), effects);
+        // AE2: Consistency check on (prevLogIndex, prevLogTerm).
+        long prevIdx = req.prevLogIndex();
+        if (prevIdx > lastLogIndex()) {
+            AppendEntriesResponse reject = new AppendEntriesResponse(
+                currentTerm, false, 0L, lastLogIndex() + 1, null, req.sequenceId());
+            emitOrDeferAfterPersist(metaPersistId, new RaftEffect.SendMessage(from, reject), effects);
+            return;
+        }
+
+        if (prevIdx < snapshotIndex) {
+            // Leader is behind our snapshot; hint nextIndex = snapshotIndex + 1.
+            AppendEntriesResponse reject = new AppendEntriesResponse(
+                currentTerm, false, 0L, snapshotIndex + 1, null, req.sequenceId());
+            emitOrDeferAfterPersist(metaPersistId, new RaftEffect.SendMessage(from, reject), effects);
+            return;
+        }
+
+        Term actualPrevTerm = termAt(prevIdx);
+        if (!actualPrevTerm.equals(req.prevLogTerm())) {
+            Term conflictTerm = actualPrevTerm;
+            long conflictIdx = prevIdx;
+            while (conflictIdx > snapshotIndex + 1 && termAt(conflictIdx - 1).equals(conflictTerm)) {
+                conflictIdx--;
+            }
+            AppendEntriesResponse reject = new AppendEntriesResponse(
+                currentTerm, false, 0L, conflictIdx, conflictTerm, req.sequenceId());
+            emitOrDeferAfterPersist(metaPersistId, new RaftEffect.SendMessage(from, reject), effects);
+            return;
+        }
+
+        // AE3 & AE4: Scan incoming entries for conflict; only truncate on conflict (unless mutated).
+        long truncateFrom = 0L;
+        List<LogEntry> toAppend = List.of();
+        List<LogEntry> incoming = req.entries();
+
+        if (!incoming.isEmpty()) {
+            if (mutations.truncateOnMatchingLongerAppendEntries()) {
+                long firstIdx = incoming.get(0).index();
+                if (firstIdx <= lastLogIndex()) {
+                    truncateFrom = firstIdx;
+                    removeLogFrom(firstIdx);
+                    durableLogIndex = Math.min(durableLogIndex, firstIdx - 1);
+                }
+                toAppend = incoming;
+                log.addAll(toAppend);
+            } else {
+                int appendStart = incoming.size();
+                for (int i = 0; i < incoming.size(); i++) {
+                    LogEntry candidate = incoming.get(i);
+                    if (candidate.index() <= lastLogIndex()) {
+                        LogEntry existing = entryAt(candidate.index());
+                        if (!existing.term().equals(candidate.term())) {
+                            truncateFrom = candidate.index();
+                            removeLogFrom(candidate.index());
+                            durableLogIndex = Math.min(durableLogIndex, candidate.index() - 1);
+                            appendStart = i;
+                            break;
+                        }
+                    } else {
+                        appendStart = i;
+                        break;
+                    }
+                }
+                if (appendStart < incoming.size()) {
+                    toAppend = incoming.subList(appendStart, incoming.size());
+                    log.addAll(toAppend);
+                }
+            }
+        }
+
+        long logPersistId = 0L;
+        if (truncateFrom > 0 || !toAppend.isEmpty()) {
+            long endIdx = lastLogIndex();
+            logPersistId = enqueueAppendEntries(truncateFrom, toAppend, endIdx, effects);
+            if (mutations.skipPersistBeforeRespond()) {
+                durableLogIndex = Math.max(durableLogIndex, endIdx);
+            }
+        }
+
+        long lastMatchedIndex = incoming.isEmpty() ? prevIdx : incoming.get(incoming.size() - 1).index();
+        if (req.leaderCommit() > pendingFollowerCommitIndex) {
+            pendingFollowerCommitIndex = Math.max(
+                pendingFollowerCommitIndex,
+                Math.min(req.leaderCommit(), lastMatchedIndex));
+        }
+
+        long gatePersistId = logPersistId != 0L ? logPersistId : metaPersistId;
+        if (gatePersistId == 0L || mutations.skipPersistBeforeRespond()) {
+            advanceFollowerCommitAndApply(effects);
+        }
+
+        AppendEntriesResponse ok = new AppendEntriesResponse(
+            currentTerm, true, lastMatchedIndex, 0L, null, req.sequenceId());
+        emitOrDeferAfterPersist(gatePersistId, new RaftEffect.SendMessage(from, ok), effects);
     }
 
+    /**
+     * Handles incoming AppendEntriesResponse on leader: updates matchIndex/nextIndex,
+     * applies fast backtracking on rejection, and advances commitIndex.
+     *
+     * @see Raft paper Figure 2 (Rules for Leaders), §5.3, §5.4.2
+     */
     private void handleAppendEntriesResponse(NodeId from, AppendEntriesResponse resp, List<RaftEffect> effects) {
         if (resp.term().isGreaterThan(currentTerm)) {
             stepDownToFollower(resp.term(), null, effects);
             scheduleElectionTimer(effects);
+            return;
+        }
+        if (role != Role.LEADER || !resp.term().equals(currentTerm)) {
+            return;
+        }
+        if (!clusterConfig.contains(from)) {
+            return;
+        }
+
+        if (resp.success()) {
+            long prevMatch = matchIndex.getOrDefault(from, 0L);
+            long newMatch = Math.max(prevMatch, resp.matchIndex());
+            matchIndex.put(from, newMatch);
+            nextIndex.put(from, Math.max(nextIndex.getOrDefault(from, 1L), newMatch + 1));
+
+            advanceLeaderCommitIndex(effects);
+
+            if (nextIndex.get(from) <= lastLogIndex()) {
+                sendAppendEntriesToPeer(from, effects);
+            }
+        } else {
+            long knownMatch = matchIndex.getOrDefault(from, 0L);
+            long candidateNext;
+            if (resp.conflictTerm() == null) {
+                candidateNext = Math.max(1L, resp.conflictIndex());
+            } else {
+                long lastOfConflictTerm = findLastIndexOfTerm(resp.conflictTerm());
+                if (lastOfConflictTerm > 0) {
+                    candidateNext = lastOfConflictTerm + 1;
+                } else {
+                    candidateNext = Math.max(1L, resp.conflictIndex());
+                }
+            }
+            long clampedNext = Math.max(knownMatch + 1, candidateNext);
+            long currentNext = nextIndex.getOrDefault(from, lastLogIndex() + 1);
+            // Allow backtracking down toward matchIndex+1, or fast-forwarding above snapshotIndex.
+            if (clampedNext != currentNext) {
+                nextIndex.put(from, clampedNext);
+                sendAppendEntriesToPeer(from, effects);
+            }
         }
     }
 
@@ -387,32 +560,107 @@ public final class RaftNode {
         preVotesGranted.clear();
         effects.add(new RaftEffect.CancelTimer(TimerType.ELECTION));
 
-        long nextIdx = lastLogIndex() + 1;
+        long prevLastIdx = lastLogIndex();
         nextIndex.clear();
         matchIndex.clear();
         for (NodeId peer : clusterConfig.allNodes()) {
             if (!peer.equals(nodeId)) {
-                nextIndex.put(peer, nextIdx);
+                nextIndex.put(peer, prevLastIdx + 1);
                 matchIndex.put(peer, 0L);
             }
         }
-        matchIndex.put(nodeId, lastLogIndex());
+        matchIndex.put(nodeId, durableLogIndex);
 
-        sendHeartbeats(effects);
+        // Append NOOP entry in currentTerm (§5.4.2, §8) to commit prior-term entries safely.
+        long noopIdx = prevLastIdx + 1;
+        LogEntry noop = new LogEntry(noopIdx, currentTerm, EntryType.NOOP, Bytes.EMPTY);
+        log.add(noop);
+        enqueueAppendEntries(0L, List.of(noop), noopIdx, effects);
+        if (mutations.skipPersistBeforeRespond()) {
+            durableLogIndex = Math.max(durableLogIndex, noopIdx);
+            matchIndex.put(nodeId, durableLogIndex);
+        }
+
+        replicateToAllPeers(effects);
         scheduleHeartbeatTimer(effects);
     }
 
-    private void sendHeartbeats(List<RaftEffect> effects) {
-        long seq = nextAppendSeq++;
-        long prevIdx = lastLogIndex();
-        Term prevTerm = lastLogTerm();
+    private void replicateToAllPeers(List<RaftEffect> effects) {
         for (NodeId peer : clusterConfig.allNodes()) {
             if (!peer.equals(nodeId)) {
-                AppendEntriesRequest hb = new AppendEntriesRequest(
-                    currentTerm, nodeId, prevIdx, prevTerm, List.of(), commitIndex, seq);
-                effects.add(new RaftEffect.SendMessage(peer, hb));
+                sendAppendEntriesToPeer(peer, effects);
             }
         }
+    }
+
+    private void sendAppendEntriesToPeer(NodeId peer, List<RaftEffect> effects) {
+        long peerNext = nextIndex.getOrDefault(peer, lastLogIndex() + 1);
+        if (peerNext <= snapshotIndex) {
+            // Phase 8 implements InstallSnapshot; clamp safely until then.
+            peerNext = snapshotIndex + 1;
+        }
+        long prevIdx = peerNext - 1;
+        Term prevTerm = termAt(prevIdx);
+        List<LogEntry> batch = sliceLogFrom(peerNext, config.maxEntriesPerAppend());
+        long seq = nextAppendSeq++;
+        AppendEntriesRequest req = new AppendEntriesRequest(
+            currentTerm, nodeId, prevIdx, prevTerm, batch, commitIndex, seq);
+        effects.add(new RaftEffect.SendMessage(peer, req));
+    }
+
+    /**
+     * Advances {@code commitIndex} on the leader only when an entry from {@code currentTerm}
+     * is replicated on a quorum of voters (unless mutated by {@link MutationConfig}).
+     *
+     * @see Raft paper §5.3, §5.4.2, Figure 8
+     */
+    private void advanceLeaderCommitIndex(List<RaftEffect> effects) {
+        long maxCheck = Math.min(lastLogIndex(), durableLogIndex);
+        for (long idx = maxCheck; idx > commitIndex; idx--) {
+            Term entryTerm = termAt(idx);
+            boolean termEligible = mutations.commitOldTermEntriesByCount() || entryTerm.equals(currentTerm);
+            if (!termEligible) {
+                continue;
+            }
+            int replicatedCount = 0;
+            for (NodeId voter : clusterConfig.voters()) {
+                long m = voter.equals(nodeId) ? durableLogIndex : matchIndex.getOrDefault(voter, 0L);
+                if (m >= idx) {
+                    replicatedCount++;
+                }
+            }
+            if (replicatedCount >= clusterConfig.quorumSize()) {
+                commitIndex = idx;
+                applyCommittedEntries(effects);
+                break;
+            }
+        }
+    }
+
+    private void advanceFollowerCommitAndApply(List<RaftEffect> effects) {
+        long newCommit = Math.min(pendingFollowerCommitIndex, durableLogIndex);
+        if (newCommit > commitIndex) {
+            commitIndex = newCommit;
+            applyCommittedEntries(effects);
+        }
+    }
+
+    private void applyCommittedEntries(List<RaftEffect> effects) {
+        if (lastApplied >= commitIndex) {
+            return;
+        }
+        List<LogEntry> toApply = new ArrayList<>();
+        Map<Long, Long> reqMap = new HashMap<>();
+        for (long idx = lastApplied + 1; idx <= commitIndex; idx++) {
+            LogEntry entry = entryAt(idx);
+            toApply.add(entry);
+            Long reqId = pendingClientProposals.remove(idx);
+            if (reqId != null) {
+                reqMap.put(idx, reqId);
+            }
+        }
+        lastApplied = commitIndex;
+        effects.add(new RaftEffect.ApplyEntries(toApply, reqMap));
     }
 
     private long stepDownToFollower(Term newTerm, NodeId newVotedFor, List<RaftEffect> effects) {
@@ -424,12 +672,35 @@ public final class RaftNode {
         preVotesGranted.clear();
         effects.add(new RaftEffect.CancelTimer(TimerType.HEARTBEAT));
         effects.add(new RaftEffect.CancelTimer(TimerType.CHECK_QUORUM));
+        failPendingProposals(effects);
         return enqueuePersistState(effects);
+    }
+
+    private void failPendingProposals(List<RaftEffect> effects) {
+        if (pendingClientProposals.isEmpty()) {
+            return;
+        }
+        for (Long reqId : pendingClientProposals.values()) {
+            effects.add(new RaftEffect.CompleteClientRequest(reqId, new ClientResult.NotLeader(null)));
+        }
+        pendingClientProposals.clear();
     }
 
     private long enqueuePersistState(List<RaftEffect> effects) {
         long persistId = nextPersistId++;
         effects.add(new RaftEffect.PersistState(persistId, currentTerm, votedFor));
+        return persistId;
+    }
+
+    private long enqueueAppendEntries(
+        long truncateFromIndex,
+        List<LogEntry> entries,
+        long endIndex,
+        List<RaftEffect> effects) {
+
+        long persistId = nextPersistId++;
+        persistedLogEndByPersistId.put(persistId, endIndex);
+        effects.add(new RaftEffect.AppendLogEntries(persistId, truncateFromIndex, entries));
         return persistId;
     }
 
@@ -444,17 +715,58 @@ public final class RaftNode {
         pendingEffectsByPersistId.computeIfAbsent(persistId, k -> new ArrayList<>()).add(effect);
     }
 
-    /**
-     * Checks whether candidate's log is at least as up-to-date as receiver's log.
-     *
-     * @see Raft paper §5.4.1
-     */
     private boolean isCandidateLogUpToDate(long candidateLastLogIndex, Term candidateLastLogTerm) {
         Term myLastTerm = lastLogTerm();
         if (!candidateLastLogTerm.equals(myLastTerm)) {
             return candidateLastLogTerm.isGreaterThan(myLastTerm);
         }
         return candidateLastLogIndex >= lastLogIndex();
+    }
+
+    private LogEntry entryAt(long index) {
+        int offset = (int) (index - snapshotIndex - 1);
+        if (offset < 0 || offset >= log.size()) {
+            throw new IllegalArgumentException("Log index out of range: " + index + " (snapshotIndex=" + snapshotIndex + ")");
+        }
+        return log.get(offset);
+    }
+
+    private Term termAt(long index) {
+        if (index == 0L) {
+            return Term.ZERO;
+        }
+        if (index == snapshotIndex) {
+            return snapshotTerm;
+        }
+        return entryAt(index).term();
+    }
+
+    private void removeLogFrom(long fromIndex) {
+        int offset = (int) (fromIndex - snapshotIndex - 1);
+        if (offset >= 0 && offset < log.size()) {
+            log.subList(offset, log.size()).clear();
+        }
+    }
+
+    private List<LogEntry> sliceLogFrom(long fromIndex, int maxCount) {
+        int start = (int) (fromIndex - snapshotIndex - 1);
+        if (start < 0 || start >= log.size()) {
+            return List.of();
+        }
+        int end = Math.min(log.size(), start + maxCount);
+        return List.copyOf(log.subList(start, end));
+    }
+
+    private long findLastIndexOfTerm(Term targetTerm) {
+        for (int i = log.size() - 1; i >= 0; i--) {
+            if (log.get(i).term().equals(targetTerm)) {
+                return log.get(i).index();
+            }
+        }
+        if (snapshotIndex > 0 && snapshotTerm.equals(targetTerm)) {
+            return snapshotIndex;
+        }
+        return 0L;
     }
 
     private long lastLogIndex() {

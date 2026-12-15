@@ -7,6 +7,7 @@ import io.raftkv.core.api.Clock;
 import io.raftkv.core.api.EntryType;
 import io.raftkv.core.api.NodeId;
 import io.raftkv.core.api.RandomSource;
+import io.raftkv.core.api.Snapshot;
 import io.raftkv.core.api.Storage;
 import io.raftkv.core.engine.ClientResult;
 import io.raftkv.core.engine.MutationConfig;
@@ -187,6 +188,20 @@ public final class RaftServerNode implements AutoCloseable {
                         enqueueEvent(new RaftEvent.PersistCompleted(a.persistId(), false));
                     }
                 });
+                case RaftEffect.TakeSnapshot take -> {
+                    Bytes data = stateMachine.snapshot();
+                    Snapshot snap = new Snapshot(
+                        take.lastIncludedIndex(), take.lastIncludedTerm(), take.lastIncludedConfig(), data);
+                    diskExecutor.execute(() -> {
+                        try {
+                            storage.saveSnapshot(snap);
+                            enqueueEvent(new RaftEvent.SnapshotCreated(snap, true));
+                        } catch (RuntimeException e) {
+                            log.error("Snapshot creation failed on {}", config.nodeId(), e);
+                            enqueueEvent(new RaftEvent.SnapshotCreated(snap, false));
+                        }
+                    });
+                }
                 case RaftEffect.SaveSnapshot s -> diskExecutor.execute(() -> {
                     try {
                         storage.saveSnapshot(s.snapshot());

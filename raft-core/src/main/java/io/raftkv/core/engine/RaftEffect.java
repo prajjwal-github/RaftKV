@@ -1,5 +1,6 @@
 package io.raftkv.core.engine;
 
+import io.raftkv.core.api.ClusterConfig;
 import io.raftkv.core.api.LogEntry;
 import io.raftkv.core.api.NodeId;
 import io.raftkv.core.api.Snapshot;
@@ -17,6 +18,7 @@ import java.util.Objects;
 public sealed interface RaftEffect permits
     RaftEffect.PersistState,
     RaftEffect.AppendLogEntries,
+    RaftEffect.TakeSnapshot,
     RaftEffect.SaveSnapshot,
     RaftEffect.SendMessage,
     RaftEffect.ApplyEntries,
@@ -35,6 +37,14 @@ public sealed interface RaftEffect permits
         public AppendLogEntries {
             Objects.requireNonNull(entries, "entries must not be null");
             entries = List.copyOf(entries);
+        }
+    }
+
+    record TakeSnapshot(long lastIncludedIndex, Term lastIncludedTerm, ClusterConfig lastIncludedConfig)
+        implements RaftEffect {
+        public TakeSnapshot {
+            Objects.requireNonNull(lastIncludedTerm, "lastIncludedTerm must not be null");
+            Objects.requireNonNull(lastIncludedConfig, "lastIncludedConfig must not be null");
         }
     }
 

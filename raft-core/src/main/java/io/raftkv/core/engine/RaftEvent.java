@@ -3,6 +3,7 @@ package io.raftkv.core.engine;
 import io.raftkv.core.api.Bytes;
 import io.raftkv.core.api.ConfigChange;
 import io.raftkv.core.api.NodeId;
+import io.raftkv.core.api.Snapshot;
 import io.raftkv.core.message.RaftMessage;
 
 import java.util.Objects;
@@ -17,6 +18,7 @@ public sealed interface RaftEvent permits
     RaftEvent.ReadIndexRequest,
     RaftEvent.ConfigChangeRequest,
     RaftEvent.PersistCompleted,
+    RaftEvent.SnapshotCreated,
     RaftEvent.SnapshotPersistCompleted {
 
     record RpcReceived(NodeId from, RaftMessage message) implements RaftEvent {
@@ -47,6 +49,12 @@ public sealed interface RaftEvent permits
     }
 
     record PersistCompleted(long persistId, boolean success) implements RaftEvent {}
+
+    record SnapshotCreated(Snapshot snapshot, boolean success) implements RaftEvent {
+        public SnapshotCreated {
+            Objects.requireNonNull(snapshot, "snapshot must not be null");
+        }
+    }
 
     record SnapshotPersistCompleted(long persistId, long lastIncludedIndex, boolean success) implements RaftEvent {}
 }

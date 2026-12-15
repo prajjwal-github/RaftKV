@@ -47,7 +47,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - Chaos scenarios (in-process + Testcontainers/Docker chaos where available) + mutation-failure proof
   - DoD: checker self-tests pass; chaos scenarios run (or marked `NOT RUN` with reason); mutation causes checker failure
 
-- [ ] **Phase 8: Snapshots and compaction**
+- [x] **Phase 8: Snapshots and compaction**
   - Snapshot creation trigger (`snapshotThresholdEntries`), binary snapshot format with CRC
   - Log compaction / prefix truncation + metadata retention (`lastIncludedIndex`, `lastIncludedTerm`, `lastIncludedConfig`)
   - Chunked `InstallSnapshot` RPC for lagging followers and restart from snapshot

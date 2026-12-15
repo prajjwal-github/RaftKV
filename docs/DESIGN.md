@@ -283,6 +283,8 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
 | §5.1–§5.3 gRPC RPC transport | `GrpcTransport`, `RaftProtoCodec`, `raftkv.proto` | Async HTTP/2 envelope delivery decoupled behind `Transport` SPI |
 | §8 Client leader discovery & retries | `RaftKvClient`, `RaftServerNode.KvServiceImpl` | Redirect hints + idempotent `(clientId, sequenceNumber)` across retries |
 | Linearizability verification | `WingGongChecker`, `HistoryRecorder`, `HistoryExporter` | P-compositionality by key, memoized DFS, `INFO` interval handling, JSON/EDN export |
+| §7 Log compaction & snapshots | `RaftNode#maybeTriggerSnapshot`, `SnapshotStore` | Threshold-based async snapshot + prefix truncation |
+| §7, Figure 13 InstallSnapshot RPC | `RaftNode#handleInstallSnapshotRequest`, `RaftNode#sendInstallSnapshotChunk` | Chunked snapshot streaming + matching-suffix retention |
 
 ## 6. Common Raft Pitfalls Checklist
 

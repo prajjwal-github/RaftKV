@@ -5,6 +5,7 @@ import io.raftkv.core.api.Clock;
 import io.raftkv.core.api.ClusterConfig;
 import io.raftkv.core.api.ConfigChange;
 import io.raftkv.core.api.NodeId;
+import io.raftkv.core.api.Snapshot;
 import io.raftkv.core.api.StateMachine;
 import io.raftkv.core.api.Storage;
 import io.raftkv.core.engine.ClientResult;
@@ -348,6 +349,15 @@ public final class DeterministicSimulator {
                     node.storage.truncateAndAppend(a.truncateFromIndex(), a.entries());
                     processEffects(node, node.raftNode.handle(new RaftEvent.PersistCompleted(a.persistId(), true)));
                 });
+                case RaftEffect.TakeSnapshot take -> {
+                    Bytes data = node.stateMachine != null ? node.stateMachine.snapshot() : Bytes.EMPTY;
+                    Snapshot snap = new Snapshot(
+                        take.lastIncludedIndex(), take.lastIncludedTerm(), take.lastIncludedConfig(), data);
+                    scheduleDiskOp(node, "TAKE_SNAP:" + node.nodeId + ":" + take.lastIncludedIndex(), () -> {
+                        node.storage.saveSnapshot(snap);
+                        processEffects(node, node.raftNode.handle(new RaftEvent.SnapshotCreated(snap, true)));
+                    });
+                }
                 case RaftEffect.SaveSnapshot s -> scheduleDiskOp(node, "SNAP_PERSIST:" + node.nodeId + ":" + s.persistId(), () -> {
                     node.storage.saveSnapshot(s.snapshot());
                     processEffects(node, node.raftNode.handle(

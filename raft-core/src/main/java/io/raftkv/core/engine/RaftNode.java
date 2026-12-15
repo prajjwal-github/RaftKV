@@ -19,7 +19,9 @@ import io.raftkv.core.message.RaftMessage;
 import io.raftkv.core.message.RequestVoteRequest;
 import io.raftkv.core.message.RequestVoteResponse;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -35,9 +37,12 @@ import java.util.Set;
  * <p>Consumes {@link RaftEvent} inputs and produces {@link RaftEffect} outputs with zero direct
  * I/O, threads, wall-clock reads, or unseeded randomness.
  *
- * @see Raft paper Figure 2, §5
+ * @see Raft paper Figure 2, Figure 13, §5, §7
  */
 public final class RaftNode {
+
+    private record PendingInstallSnapshot(Snapshot snapshot, NodeId sender, long totalBytes, Term termAtReceipt) {
+    }
 
     private final NodeId nodeId;
     private final RaftConfig config;
@@ -55,16 +60,24 @@ public final class RaftNode {
     private long lastApplied = 0L;
     private long snapshotIndex = 0L;
     private Term snapshotTerm = Term.ZERO;
+    private Snapshot latestSnapshot;
+    private boolean snapshotInProgress = false;
     private long durableLogIndex = 0L;
     private ClusterConfig clusterConfig;
     private final List<LogEntry> log = new ArrayList<>();
 
     private final Map<NodeId, Long> nextIndex = new HashMap<>();
     private final Map<NodeId, Long> matchIndex = new HashMap<>();
+    private final Map<NodeId, Long> snapshotOffsetByPeer = new HashMap<>();
 
     private final Set<NodeId> votesGranted = new HashSet<>();
     private final Set<NodeId> preVotesGranted = new HashSet<>();
     private final Map<Long, Long> pendingClientProposals = new HashMap<>();
+
+    // Follower chunked InstallSnapshot reassembly buffer.
+    private long incomingSnapIndex = -1L;
+    private long incomingSnapOffset = 0L;
+    private ByteArrayOutputStream incomingSnapBuffer;
 
     private long electionTimerId = 0L;
     private long heartbeatTimerId = 0L;
@@ -75,6 +88,7 @@ public final class RaftNode {
     private long nextPersistId = 1L;
     private final Map<Long, List<RaftEffect>> pendingEffectsByPersistId = new LinkedHashMap<>();
     private final Map<Long, Long> persistedLogEndByPersistId = new HashMap<>();
+    private final Map<Long, PendingInstallSnapshot> pendingInstallSnapshots = new HashMap<>();
 
     public RaftNode(
         NodeId nodeId,
@@ -99,6 +113,7 @@ public final class RaftNode {
 
         if (snapshot != null && snapshot.isPresent()) {
             Snapshot snap = snapshot.get();
+            this.latestSnapshot = snap;
             this.snapshotIndex = snap.lastIncludedIndex();
             this.snapshotTerm = snap.lastIncludedTerm();
             this.clusterConfig = snap.lastIncludedConfig();
@@ -135,11 +150,76 @@ public final class RaftNode {
             case RaftEvent.ConfigChangeRequest cfg ->
                 effects.add(new RaftEffect.CompleteClientRequest(
                     cfg.requestId(), new ClientResult.NotLeader(leaderId)));
-            case RaftEvent.SnapshotPersistCompleted ignored -> {
-                // Snapshot persistence handled in Phase 8.
-            }
+            case RaftEvent.SnapshotCreated created -> handleSnapshotCreated(created);
+            case RaftEvent.SnapshotPersistCompleted snapPersist -> handleSnapshotPersistCompleted(snapPersist, effects);
         }
         return effects;
+    }
+
+    private void handleSnapshotCreated(RaftEvent.SnapshotCreated created) {
+        snapshotInProgress = false;
+        if (!created.success()) {
+            return;
+        }
+        Snapshot snap = created.snapshot();
+        if (snap.lastIncludedIndex() <= snapshotIndex || snap.lastIncludedIndex() > lastApplied) {
+            return;
+        }
+        compactLogThrough(snap.lastIncludedIndex(), snap.lastIncludedTerm(), snap);
+    }
+
+    private void handleSnapshotPersistCompleted(
+        RaftEvent.SnapshotPersistCompleted snapPersist,
+        List<RaftEffect> effects) {
+
+        PendingInstallSnapshot pending = pendingInstallSnapshots.remove(snapPersist.persistId());
+        if (pending == null || !snapPersist.success()) {
+            return;
+        }
+
+        Snapshot snap = pending.snapshot();
+        if (snap.lastIncludedIndex() > snapshotIndex) {
+            boolean matchesExistingEntry = snap.lastIncludedIndex() <= lastLogIndex()
+                && snap.lastIncludedIndex() > snapshotIndex
+                && termAt(snap.lastIncludedIndex()).equals(snap.lastIncludedTerm());
+
+            if (matchesExistingEntry) {
+                compactLogThrough(snap.lastIncludedIndex(), snap.lastIncludedTerm(), snap);
+            } else {
+                log.clear();
+                snapshotIndex = snap.lastIncludedIndex();
+                snapshotTerm = snap.lastIncludedTerm();
+                latestSnapshot = snap;
+                clusterConfig = snap.lastIncludedConfig();
+                durableLogIndex = Math.max(durableLogIndex, snap.lastIncludedIndex());
+            }
+
+            commitIndex = Math.max(commitIndex, snap.lastIncludedIndex());
+            pendingFollowerCommitIndex = Math.max(pendingFollowerCommitIndex, snap.lastIncludedIndex());
+
+            if (lastApplied < snap.lastIncludedIndex()) {
+                lastApplied = snap.lastIncludedIndex();
+                effects.add(new RaftEffect.ApplySnapshot(snap));
+            }
+            applyCommittedEntries(effects);
+        }
+
+        effects.add(new RaftEffect.SendMessage(
+            pending.sender(),
+            new InstallSnapshotResponse(currentTerm, pending.totalBytes(), true)));
+    }
+
+    private void compactLogThrough(long index, Term term, Snapshot snap) {
+        int removeCount = (int) (index - snapshotIndex);
+        if (removeCount > 0 && removeCount <= log.size()) {
+            log.subList(0, removeCount).clear();
+        } else if (removeCount > log.size()) {
+            log.clear();
+        }
+        snapshotIndex = index;
+        snapshotTerm = term;
+        latestSnapshot = snap;
+        durableLogIndex = Math.max(durableLogIndex, index);
     }
 
     private void handlePersistCompleted(RaftEvent.PersistCompleted persist, List<RaftEffect> effects) {
@@ -220,12 +300,8 @@ public final class RaftNode {
             case RequestVoteResponse resp -> handleRequestVoteResponse(from, resp, effects);
             case AppendEntriesRequest req -> handleAppendEntriesRequest(from, req, effects);
             case AppendEntriesResponse resp -> handleAppendEntriesResponse(from, resp, effects);
-            case InstallSnapshotRequest ignored -> {
-                // Implemented in Phase 8.
-            }
-            case InstallSnapshotResponse ignored -> {
-                // Implemented in Phase 8.
-            }
+            case InstallSnapshotRequest req -> handleInstallSnapshotRequest(from, req, effects);
+            case InstallSnapshotResponse resp -> handleInstallSnapshotResponse(from, resp, effects);
         }
     }
 
@@ -356,7 +432,6 @@ public final class RaftNode {
         }
 
         if (prevIdx < snapshotIndex) {
-            // Leader is behind our snapshot; hint nextIndex = snapshotIndex + 1.
             AppendEntriesResponse reject = new AppendEntriesResponse(
                 currentTerm, false, 0L, snapshotIndex + 1, null, req.sequenceId());
             emitOrDeferAfterPersist(metaPersistId, new RaftEffect.SendMessage(from, reject), effects);
@@ -487,9 +562,126 @@ public final class RaftNode {
             }
             long clampedNext = Math.max(knownMatch + 1, candidateNext);
             long currentNext = nextIndex.getOrDefault(from, lastLogIndex() + 1);
-            // Allow backtracking down toward matchIndex+1, or fast-forwarding above snapshotIndex.
             if (clampedNext != currentNext) {
                 nextIndex.put(from, clampedNext);
+                if (clampedNext <= snapshotIndex) {
+                    snapshotOffsetByPeer.put(from, 0L);
+                }
+                sendAppendEntriesToPeer(from, effects);
+            }
+        }
+    }
+
+    /**
+     * Handles incoming chunked {@link InstallSnapshotRequest} on a follower.
+     *
+     * @see Raft paper §7, Figure 13 (InstallSnapshot RPC receiver impl. #1-#8)
+     */
+    private void handleInstallSnapshotRequest(NodeId from, InstallSnapshotRequest req, List<RaftEffect> effects) {
+        if (req.term().isLessThan(currentTerm)) {
+            effects.add(new RaftEffect.SendMessage(from, new InstallSnapshotResponse(currentTerm, 0L, false)));
+            return;
+        }
+
+        long metaPersistId = 0L;
+        if (req.term().isGreaterThan(currentTerm)) {
+            metaPersistId = stepDownToFollower(req.term(), null, effects);
+        } else if (role != Role.FOLLOWER) {
+            role = Role.FOLLOWER;
+            votesGranted.clear();
+            preVotesGranted.clear();
+            effects.add(new RaftEffect.CancelTimer(TimerType.HEARTBEAT));
+            effects.add(new RaftEffect.CancelTimer(TimerType.CHECK_QUORUM));
+        }
+
+        leaderId = req.leaderId();
+        lastLeaderHeardMillis = clock.nowMillis();
+        scheduleElectionTimer(effects);
+
+        // Guard against installing an obsolete snapshot over newer compacted state.
+        if (req.lastIncludedIndex() <= snapshotIndex || req.lastIncludedIndex() <= commitIndex) {
+            long nextOff = req.offset() + req.data().size();
+            emitOrDeferAfterPersist(metaPersistId,
+                new RaftEffect.SendMessage(from, new InstallSnapshotResponse(currentTerm, nextOff, true)),
+                effects);
+            return;
+        }
+
+        if (req.offset() == 0L) {
+            incomingSnapIndex = req.lastIncludedIndex();
+            incomingSnapOffset = 0L;
+            incomingSnapBuffer = new ByteArrayOutputStream();
+        }
+
+        if (incomingSnapIndex != req.lastIncludedIndex() || req.offset() != incomingSnapOffset
+            || incomingSnapBuffer == null) {
+            emitOrDeferAfterPersist(metaPersistId,
+                new RaftEffect.SendMessage(from, new InstallSnapshotResponse(currentTerm, 0L, false)),
+                effects);
+            return;
+        }
+
+        byte[] chunk = req.data().toByteArray();
+        incomingSnapBuffer.write(chunk, 0, chunk.length);
+        incomingSnapOffset += chunk.length;
+
+        if (!req.done()) {
+            emitOrDeferAfterPersist(metaPersistId,
+                new RaftEffect.SendMessage(
+                    from, new InstallSnapshotResponse(currentTerm, incomingSnapOffset, true)),
+                effects);
+            return;
+        }
+
+        Snapshot snap = new Snapshot(
+            req.lastIncludedIndex(),
+            req.lastIncludedTerm(),
+            req.lastIncludedConfig(),
+            Bytes.copyOf(incomingSnapBuffer.toByteArray()));
+        long totalBytes = incomingSnapOffset;
+        incomingSnapIndex = -1L;
+        incomingSnapOffset = 0L;
+        incomingSnapBuffer = null;
+
+        long snapPersistId = nextPersistId++;
+        pendingInstallSnapshots.put(snapPersistId, new PendingInstallSnapshot(snap, from, totalBytes, currentTerm));
+        effects.add(new RaftEffect.SaveSnapshot(snapPersistId, snap));
+    }
+
+    /**
+     * Handles {@link InstallSnapshotResponse} on the leader, streaming the next chunk or
+     * resuming {@code AppendEntries} replication once the snapshot is durable on the follower.
+     *
+     * @see Raft paper §7, Figure 13
+     */
+    private void handleInstallSnapshotResponse(NodeId from, InstallSnapshotResponse resp, List<RaftEffect> effects) {
+        if (resp.term().isGreaterThan(currentTerm)) {
+            stepDownToFollower(resp.term(), null, effects);
+            scheduleElectionTimer(effects);
+            return;
+        }
+        if (role != Role.LEADER || !resp.term().equals(currentTerm) || !clusterConfig.contains(from)) {
+            return;
+        }
+        if (latestSnapshot == null) {
+            return;
+        }
+        if (!resp.success()) {
+            snapshotOffsetByPeer.put(from, 0L);
+            return;
+        }
+        long snapBytes = latestSnapshot.data().size();
+        if (resp.nextOffset() < snapBytes) {
+            snapshotOffsetByPeer.put(from, resp.nextOffset());
+            sendInstallSnapshotChunk(from, effects);
+        } else {
+            snapshotOffsetByPeer.remove(from);
+            long snapIdx = latestSnapshot.lastIncludedIndex();
+            long newMatch = Math.max(matchIndex.getOrDefault(from, 0L), snapIdx);
+            matchIndex.put(from, newMatch);
+            nextIndex.put(from, Math.max(nextIndex.getOrDefault(from, 1L), newMatch + 1));
+            advanceLeaderCommitIndex(effects);
+            if (nextIndex.get(from) <= lastLogIndex()) {
                 sendAppendEntriesToPeer(from, effects);
             }
         }
@@ -558,6 +750,7 @@ public final class RaftNode {
         leaderId = nodeId;
         votesGranted.clear();
         preVotesGranted.clear();
+        snapshotOffsetByPeer.clear();
         effects.add(new RaftEffect.CancelTimer(TimerType.ELECTION));
 
         long prevLastIdx = lastLogIndex();
@@ -595,8 +788,11 @@ public final class RaftNode {
 
     private void sendAppendEntriesToPeer(NodeId peer, List<RaftEffect> effects) {
         long peerNext = nextIndex.getOrDefault(peer, lastLogIndex() + 1);
+        if (peerNext <= snapshotIndex && latestSnapshot != null) {
+            sendInstallSnapshotChunk(peer, effects);
+            return;
+        }
         if (peerNext <= snapshotIndex) {
-            // Phase 8 implements InstallSnapshot; clamp safely until then.
             peerNext = snapshotIndex + 1;
         }
         long prevIdx = peerNext - 1;
@@ -605,6 +801,26 @@ public final class RaftNode {
         long seq = nextAppendSeq++;
         AppendEntriesRequest req = new AppendEntriesRequest(
             currentTerm, nodeId, prevIdx, prevTerm, batch, commitIndex, seq);
+        effects.add(new RaftEffect.SendMessage(peer, req));
+    }
+
+    private void sendInstallSnapshotChunk(NodeId peer, List<RaftEffect> effects) {
+        long offset = snapshotOffsetByPeer.getOrDefault(peer, 0L);
+        byte[] full = latestSnapshot.data().toByteArray();
+        int start = (int) Math.min(offset, full.length);
+        int end = Math.min(full.length, start + config.snapshotChunkBytes());
+        Bytes chunk = Bytes.copyOf(Arrays.copyOfRange(full, start, end));
+        boolean done = end >= full.length;
+
+        InstallSnapshotRequest req = new InstallSnapshotRequest(
+            currentTerm,
+            nodeId,
+            latestSnapshot.lastIncludedIndex(),
+            latestSnapshot.lastIncludedTerm(),
+            latestSnapshot.lastIncludedConfig(),
+            start,
+            chunk,
+            done);
         effects.add(new RaftEffect.SendMessage(peer, req));
     }
 
@@ -661,6 +877,17 @@ public final class RaftNode {
         }
         lastApplied = commitIndex;
         effects.add(new RaftEffect.ApplyEntries(toApply, reqMap));
+        maybeTriggerSnapshot(effects);
+    }
+
+    private void maybeTriggerSnapshot(List<RaftEffect> effects) {
+        if (config.snapshotThresholdEntries() <= 0 || snapshotInProgress) {
+            return;
+        }
+        if ((lastApplied - snapshotIndex) >= config.snapshotThresholdEntries() && lastApplied > snapshotIndex) {
+            snapshotInProgress = true;
+            effects.add(new RaftEffect.TakeSnapshot(lastApplied, termAt(lastApplied), clusterConfig));
+        }
     }
 
     private long stepDownToFollower(Term newTerm, NodeId newVotedFor, List<RaftEffect> effects) {
@@ -670,6 +897,7 @@ public final class RaftNode {
         leaderId = null;
         votesGranted.clear();
         preVotesGranted.clear();
+        snapshotOffsetByPeer.clear();
         effects.add(new RaftEffect.CancelTimer(TimerType.HEARTBEAT));
         effects.add(new RaftEffect.CancelTimer(TimerType.CHECK_QUORUM));
         failPendingProposals(effects);
@@ -726,7 +954,8 @@ public final class RaftNode {
     private LogEntry entryAt(long index) {
         int offset = (int) (index - snapshotIndex - 1);
         if (offset < 0 || offset >= log.size()) {
-            throw new IllegalArgumentException("Log index out of range: " + index + " (snapshotIndex=" + snapshotIndex + ")");
+            throw new IllegalArgumentException(
+                "Log index out of range: " + index + " (snapshotIndex=" + snapshotIndex + ")");
         }
         return log.get(offset);
     }

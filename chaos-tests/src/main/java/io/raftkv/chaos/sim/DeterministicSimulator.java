@@ -39,7 +39,8 @@ public final class DeterministicSimulator {
     public static final class SimNode {
         private final NodeId nodeId;
         private final Storage storage;
-        private final StateMachine stateMachine;
+        private final Supplier<StateMachine> stateMachineFactory;
+        private StateMachine stateMachine;
         private final SeededRandom random;
         private final RaftConfig raftConfig;
         private final MutationConfig mutations;
@@ -47,12 +48,14 @@ public final class DeterministicSimulator {
         private final Map<TimerType, Long> activeTimers = new EnumMap<>(TimerType.class);
         private RaftNode raftNode;
         private boolean crashed;
+        private long diskEpoch = 0L;
+        private long diskBusyUntilMillis = 0L;
 
         SimNode(
             NodeId nodeId,
             ClusterConfig initialConfig,
             Storage storage,
-            StateMachine stateMachine,
+            Supplier<StateMachine> stateMachineFactory,
             RaftConfig raftConfig,
             Clock clock,
             SeededRandom random,
@@ -61,7 +64,7 @@ public final class DeterministicSimulator {
             this.nodeId = nodeId;
             this.initialConfig = initialConfig;
             this.storage = storage;
-            this.stateMachine = stateMachine;
+            this.stateMachineFactory = stateMachineFactory;
             this.raftConfig = raftConfig;
             this.clock = clock;
             this.random = random;
@@ -73,6 +76,8 @@ public final class DeterministicSimulator {
 
         void reconstructRaftNode() {
             var snap = storage.loadSnapshot();
+            // Volatile state machine RAM is wiped on crash/restart and restored from snapshot + log replay.
+            this.stateMachine = stateMachineFactory.get();
             this.raftNode = new RaftNode(
                 nodeId,
                 initialConfig,
@@ -161,7 +166,7 @@ public final class DeterministicSimulator {
                 id,
                 initialConfig,
                 new InMemoryStorage(),
-                stateMachineFactory.get(),
+                stateMachineFactory,
                 raftConfig,
                 clock,
                 masterRandom.derive("node:" + id.id()),
@@ -263,6 +268,7 @@ public final class DeterministicSimulator {
             return;
         }
         node.crashed = true;
+        node.diskEpoch++;
         node.activeTimers.clear();
         trace.record(clock.nowMillis(), 0, "NODE_CRASH", id.id());
     }
@@ -334,25 +340,20 @@ public final class DeterministicSimulator {
                 return;
             }
             switch (effect) {
-                case RaftEffect.PersistState p -> {
+                case RaftEffect.PersistState p -> scheduleDiskOp(node, "PERSIST_META:" + node.nodeId + ":" + p.persistId(), () -> {
                     node.storage.saveMetadata(p.currentTerm(), p.votedFor());
-                    schedulePersistCompleted(node, p.persistId(), true);
-                }
-                case RaftEffect.AppendLogEntries a -> {
+                    processEffects(node, node.raftNode.handle(new RaftEvent.PersistCompleted(p.persistId(), true)));
+                });
+                case RaftEffect.AppendLogEntries a -> scheduleDiskOp(node, "PERSIST_WAL:" + node.nodeId + ":" + a.persistId(), () -> {
                     node.storage.truncateAndAppend(a.truncateFromIndex(), a.entries());
-                    schedulePersistCompleted(node, a.persistId(), true);
-                }
-                case RaftEffect.SaveSnapshot s -> {
+                    processEffects(node, node.raftNode.handle(new RaftEvent.PersistCompleted(a.persistId(), true)));
+                });
+                case RaftEffect.SaveSnapshot s -> scheduleDiskOp(node, "SNAP_PERSIST:" + node.nodeId + ":" + s.persistId(), () -> {
                     node.storage.saveSnapshot(s.snapshot());
-                    scheduler.scheduleAt(clock.nowMillis() + diskLatencyMillis,
-                        "SNAP_PERSIST:" + node.nodeId + ":" + s.persistId(), () -> {
-                            if (!node.crashed) {
-                                processEffects(node, node.raftNode.handle(
-                                    new RaftEvent.SnapshotPersistCompleted(
-                                        s.persistId(), s.snapshot().lastIncludedIndex(), true)));
-                            }
-                        });
-                }
+                    processEffects(node, node.raftNode.handle(
+                        new RaftEvent.SnapshotPersistCompleted(
+                            s.persistId(), s.snapshot().lastIncludedIndex(), true)));
+                });
                 case RaftEffect.SendMessage m -> {
                     SimNode targetNode = nodes.get(m.to());
                     network.send(node.nodeId, m.to(), m.message(), (from, msg) -> {
@@ -404,12 +405,15 @@ public final class DeterministicSimulator {
         }
     }
 
-    private void schedulePersistCompleted(SimNode node, long persistId, boolean success) {
-        scheduler.scheduleAt(clock.nowMillis() + diskLatencyMillis,
-            "PERSIST:" + node.nodeId + ":" + persistId, () -> {
-                if (!node.crashed) {
-                    processEffects(node, node.raftNode.handle(new RaftEvent.PersistCompleted(persistId, success)));
-                }
-            });
+    private void scheduleDiskOp(SimNode node, String label, Runnable diskTask) {
+        long epoch = node.diskEpoch;
+        long startAt = Math.max(clock.nowMillis(), node.diskBusyUntilMillis);
+        long finishAt = startAt + diskLatencyMillis;
+        node.diskBusyUntilMillis = finishAt;
+        scheduler.scheduleAt(finishAt, label, () -> {
+            if (!node.crashed && node.diskEpoch == epoch) {
+                diskTask.run();
+            }
+        });
     }
 }

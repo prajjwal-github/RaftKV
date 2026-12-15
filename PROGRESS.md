@@ -34,7 +34,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - `docker/Dockerfile`, `docker/compose-3.yml`, `docker/compose-5.yml`
   - DoD: in-process 3-node gRPC integration test (elect, PUT/GET, kill leader, client succeeds); `docker compose -f docker/compose-3.yml config` validates
 
-- [ ] **Phase 6: Invariant checker + randomized simulation at scale**
+- [x] **Phase 6: Invariant checker + randomized simulation at scale**
   - Safety invariant checker run after every simulation step (Election Safety, Leader Append-Only, Log Matching, Leader Completeness, State Machine Safety)
   - Randomized fault schedules across >= 1,000 seeds per scenario
   - Mutation testing (`MutationConfig`) proving the simulator catches deliberate Raft bugs

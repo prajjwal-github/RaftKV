@@ -40,7 +40,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - Mutation testing (`MutationConfig`) proving the simulator catches deliberate Raft bugs
   - DoD: >= 1,000 seeds/scenario pass; every mutation caught; results recorded
 
-- [ ] **Phase 7: Linearizability checker + chaos suite**
+- [x] **Phase 7: Linearizability checker + chaos suite**
   - Wing & Gong / Porcupine-style linearizability checker with memoization and P-compositionality by key
   - Jepsen-style history recorder and failing-history artifact export (`chaos-tests/target/histories/`)
   - Checker self-tests (known-linearizable & known-non-linearizable histories)

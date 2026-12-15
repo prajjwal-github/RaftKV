@@ -282,6 +282,7 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
 | Figure 2 Persistent `log[]` | `FileStorage`, `WalSegment` | Segmented WAL with CRC32C per record, fsync, torn-tail truncation |
 | §5.1–§5.3 gRPC RPC transport | `GrpcTransport`, `RaftProtoCodec`, `raftkv.proto` | Async HTTP/2 envelope delivery decoupled behind `Transport` SPI |
 | §8 Client leader discovery & retries | `RaftKvClient`, `RaftServerNode.KvServiceImpl` | Redirect hints + idempotent `(clientId, sequenceNumber)` across retries |
+| Linearizability verification | `WingGongChecker`, `HistoryRecorder`, `HistoryExporter` | P-compositionality by key, memoized DFS, `INFO` interval handling, JSON/EDN export |
 
 ## 6. Common Raft Pitfalls Checklist
 

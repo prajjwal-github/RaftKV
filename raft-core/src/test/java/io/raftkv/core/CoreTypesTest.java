@@ -85,6 +85,7 @@ class CoreTypesTest {
             List.of(),
             Optional.empty(),
             RaftConfig.defaults(),
+            () -> 0L,
             new io.raftkv.core.api.RandomSource() {
                 @Override
                 public int nextInt(int bound) {

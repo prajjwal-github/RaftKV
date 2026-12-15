@@ -9,7 +9,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - Deterministic simulator (virtual clock, event scheduler, simulated network with drop/delay/duplicate/reorder/partition)
   - DoD: `mvn -q verify` green; simulator unit tests pass (same-seed-same-trace, faults, partitions)
 
-- [ ] **Phase 2: Leader election**
+- [x] **Phase 2: Leader election**
   - Roles (`FOLLOWER`, `PRE_CANDIDATE`, `CANDIDATE`, `LEADER`), terms, randomized election timer
   - `RequestVote` handling and up-to-date log check (paper §5.2, §5.4.1)
   - Explicit persist-before-respond gate for `currentTerm` and `votedFor`

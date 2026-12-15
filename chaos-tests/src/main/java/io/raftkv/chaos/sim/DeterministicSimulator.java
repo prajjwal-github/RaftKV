@@ -1,6 +1,7 @@
 package io.raftkv.chaos.sim;
 
 import io.raftkv.core.api.Bytes;
+import io.raftkv.core.api.Clock;
 import io.raftkv.core.api.ClusterConfig;
 import io.raftkv.core.api.ConfigChange;
 import io.raftkv.core.api.NodeId;
@@ -52,6 +53,7 @@ public final class DeterministicSimulator {
             Storage storage,
             StateMachine stateMachine,
             RaftConfig raftConfig,
+            Clock clock,
             SeededRandom random,
             MutationConfig mutations) {
 
@@ -60,10 +62,13 @@ public final class DeterministicSimulator {
             this.storage = storage;
             this.stateMachine = stateMachine;
             this.raftConfig = raftConfig;
+            this.clock = clock;
             this.random = random;
             this.mutations = mutations;
             reconstructRaftNode();
         }
+
+        private final Clock clock;
 
         void reconstructRaftNode() {
             var snap = storage.loadSnapshot();
@@ -74,6 +79,7 @@ public final class DeterministicSimulator {
                 storage.loadLog(),
                 snap,
                 raftConfig,
+                clock,
                 random,
                 mutations
             );
@@ -144,6 +150,7 @@ public final class DeterministicSimulator {
                 new InMemoryStorage(),
                 null,
                 raftConfig,
+                clock,
                 masterRandom.derive("node:" + id.id()),
                 mutations
             );

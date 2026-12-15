@@ -5,3 +5,4 @@ target/
 *.log
 *.class
 hs_err_pid*
+.jqwik-database

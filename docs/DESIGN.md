@@ -270,6 +270,10 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
 | Paper Section / Figure 2 Rule | Class#Method | Notes |
 |---|---|---|
 | §5.1–§5.4 State & RPC records | `RaftNode`, `RaftMessage` | Pure state + immutable records |
+| §5.1 Term rule (All Servers) | `RaftNode#stepDownToFollower` | Updates term, clears vote, persists before responding |
+| §5.2 Leader election & randomized timeouts | `RaftNode#startElection`, `RaftNode#scheduleElectionTimer` | Pre-Vote optional (§9.6), voter-only election initiation |
+| §5.2 RequestVote receiver (Fig. 2 RV1–RV2) | `RaftNode#handleRequestVoteRequest` | Persists `currentTerm` & `votedFor` before emitting response |
+| §5.4.1 Up-to-date log election restriction | `RaftNode#isCandidateLogUpToDate` | Compares last log term, then last log index |
 
 ## 6. Common Raft Pitfalls Checklist
 

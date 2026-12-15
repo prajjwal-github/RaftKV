@@ -1,0 +1,66 @@
+services:
+  raft-1:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raftkv-1
+    environment:
+      RAFT_NODE_ID: n1
+      RAFT_PORT: "9001"
+      RAFT_METRICS_PORT: "9100"
+      RAFT_DATA_DIR: /data/n1
+      RAFT_PEERS: n1=raft-1:9001,n2=raft-2:9002,n3=raft-3:9003
+    ports:
+      - "9001:9001"
+      - "9101:9100"
+    volumes:
+      - raft1-data:/data/n1
+    networks:
+      - raftnet
+
+  raft-2:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raftkv-2
+    environment:
+      RAFT_NODE_ID: n2
+      RAFT_PORT: "9002"
+      RAFT_METRICS_PORT: "9100"
+      RAFT_DATA_DIR: /data/n2
+      RAFT_PEERS: n1=raft-1:9001,n2=raft-2:9002,n3=raft-3:9003
+    ports:
+      - "9002:9002"
+      - "9102:9100"
+    volumes:
+      - raft2-data:/data/n2
+    networks:
+      - raftnet
+
+  raft-3:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raftkv-3
+    environment:
+      RAFT_NODE_ID: n3
+      RAFT_PORT: "9003"
+      RAFT_METRICS_PORT: "9100"
+      RAFT_DATA_DIR: /data/n3
+      RAFT_PEERS: n1=raft-1:9001,n2=raft-2:9002,n3=raft-3:9003
+    ports:
+      - "9003:9003"
+      - "9103:9100"
+    volumes:
+      - raft3-data:/data/n3
+    networks:
+      - raftnet
+
+volumes:
+  raft1-data:
+  raft2-data:
+  raft3-data:
+
+networks:
+  raftnet:
+    driver: bridge

@@ -1,0 +1,161 @@
+syntax = "proto3";
+
+package io.raftkv.proto;
+
+option java_multiple_files = true;
+option java_package = "io.raftkv.proto";
+option java_outer_classname = "RaftKvProto";
+
+service RaftConsensus {
+  rpc Deliver (RaftEnvelope) returns (DeliverAck);
+}
+
+service KvService {
+  rpc Execute (KvRequestProto) returns (KvReplyProto);
+  rpc ChangeConfig (ConfigChangeProto) returns (ConfigChangeReplyProto);
+  rpc Status (StatusRequestProto) returns (StatusReplyProto);
+}
+
+message DeliverAck {}
+
+message ClusterConfigProto {
+  repeated string voters = 1;
+  repeated string learners = 2;
+}
+
+enum EntryTypeProto {
+  ENTRY_COMMAND = 0;
+  ENTRY_NOOP = 1;
+  ENTRY_CONFIGURATION = 2;
+}
+
+message LogEntryProto {
+  int64 index = 1;
+  int64 term = 2;
+  EntryTypeProto type = 3;
+  bytes data = 4;
+}
+
+message RequestVoteReqProto {
+  int64 term = 1;
+  string candidate_id = 2;
+  int64 last_log_index = 3;
+  int64 last_log_term = 4;
+  bool pre_vote = 5;
+}
+
+message RequestVoteRespProto {
+  int64 term = 1;
+  bool vote_granted = 2;
+  bool pre_vote = 3;
+  int64 request_term = 4;
+}
+
+message AppendEntriesReqProto {
+  int64 term = 1;
+  string leader_id = 2;
+  int64 prev_log_index = 3;
+  int64 prev_log_term = 4;
+  repeated LogEntryProto entries = 5;
+  int64 leader_commit = 6;
+  int64 sequence_id = 7;
+}
+
+message AppendEntriesRespProto {
+  int64 term = 1;
+  bool success = 2;
+  int64 match_index = 3;
+  int64 conflict_index = 4;
+  int64 conflict_term = 5;
+  bool has_conflict_term = 6;
+  int64 sequence_id = 7;
+}
+
+message InstallSnapshotReqProto {
+  int64 term = 1;
+  string leader_id = 2;
+  int64 last_included_index = 3;
+  int64 last_included_term = 4;
+  ClusterConfigProto last_included_config = 5;
+  int64 offset = 6;
+  bytes data = 7;
+  bool done = 8;
+}
+
+message InstallSnapshotRespProto {
+  int64 term = 1;
+  int64 next_offset = 2;
+  bool success = 3;
+}
+
+message RaftEnvelope {
+  string sender_id = 1;
+  oneof payload {
+    RequestVoteReqProto request_vote_req = 2;
+    RequestVoteRespProto request_vote_resp = 3;
+    AppendEntriesReqProto append_entries_req = 4;
+    AppendEntriesRespProto append_entries_resp = 5;
+    InstallSnapshotReqProto install_snapshot_req = 6;
+    InstallSnapshotRespProto install_snapshot_resp = 7;
+  }
+}
+
+enum KvOpProto {
+  KV_GET = 0;
+  KV_PUT = 1;
+  KV_DELETE = 2;
+  KV_CAS = 3;
+}
+
+message KvRequestProto {
+  int64 client_id = 1;
+  int64 sequence_number = 2;
+  KvOpProto op = 3;
+  string key = 4;
+  bytes value = 5;
+  bytes expected_value = 6;
+  bool has_expected_value = 7;
+}
+
+message KvReplyProto {
+  bool ok = 1;
+  bool found = 2;
+  bytes value = 3;
+  string error = 4;
+  bool not_leader = 5;
+  string leader_id = 6;
+  string leader_address = 7;
+}
+
+enum ConfigChangeTypeProto {
+  CC_ADD_LEARNER = 0;
+  CC_PROMOTE_VOTER = 1;
+  CC_ADD_VOTER = 2;
+  CC_REMOVE_SERVER = 3;
+}
+
+message ConfigChangeProto {
+  ConfigChangeTypeProto type = 1;
+  string target_node_id = 2;
+  string target_address = 3;
+}
+
+message ConfigChangeReplyProto {
+  bool ok = 1;
+  string error = 2;
+  bool not_leader = 3;
+  string leader_id = 4;
+  string leader_address = 5;
+}
+
+message StatusRequestProto {}
+
+message StatusReplyProto {
+  string node_id = 1;
+  string role = 2;
+  int64 current_term = 3;
+  string leader_id = 4;
+  int64 commit_index = 5;
+  int64 last_applied = 6;
+  int64 last_log_index = 7;
+}

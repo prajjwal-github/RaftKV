@@ -1,0 +1,106 @@
+services:
+  raft-1:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raftkv-5-1
+    environment:
+      RAFT_NODE_ID: n1
+      RAFT_PORT: "9001"
+      RAFT_METRICS_PORT: "9100"
+      RAFT_DATA_DIR: /data/n1
+      RAFT_PEERS: n1=raft-1:9001,n2=raft-2:9002,n3=raft-3:9003,n4=raft-4:9004,n5=raft-5:9005
+    ports:
+      - "9001:9001"
+      - "9101:9100"
+    volumes:
+      - raft5-1-data:/data/n1
+    networks:
+      - raftnet5
+
+  raft-2:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raftkv-5-2
+    environment:
+      RAFT_NODE_ID: n2
+      RAFT_PORT: "9002"
+      RAFT_METRICS_PORT: "9100"
+      RAFT_DATA_DIR: /data/n2
+      RAFT_PEERS: n1=raft-1:9001,n2=raft-2:9002,n3=raft-3:9003,n4=raft-4:9004,n5=raft-5:9005
+    ports:
+      - "9002:9002"
+      - "9102:9100"
+    volumes:
+      - raft5-2-data:/data/n2
+    networks:
+      - raftnet5
+
+  raft-3:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raftkv-5-3
+    environment:
+      RAFT_NODE_ID: n3
+      RAFT_PORT: "9003"
+      RAFT_METRICS_PORT: "9100"
+      RAFT_DATA_DIR: /data/n3
+      RAFT_PEERS: n1=raft-1:9001,n2=raft-2:9002,n3=raft-3:9003,n4=raft-4:9004,n5=raft-5:9005
+    ports:
+      - "9003:9003"
+      - "9103:9100"
+    volumes:
+      - raft5-3-data:/data/n3
+    networks:
+      - raftnet5
+
+  raft-4:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raftkv-5-4
+    environment:
+      RAFT_NODE_ID: n4
+      RAFT_PORT: "9004"
+      RAFT_METRICS_PORT: "9100"
+      RAFT_DATA_DIR: /data/n4
+      RAFT_PEERS: n1=raft-1:9001,n2=raft-2:9002,n3=raft-3:9003,n4=raft-4:9004,n5=raft-5:9005
+    ports:
+      - "9004:9004"
+      - "9104:9100"
+    volumes:
+      - raft5-4-data:/data/n4
+    networks:
+      - raftnet5
+
+  raft-5:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raftkv-5-5
+    environment:
+      RAFT_NODE_ID: n5
+      RAFT_PORT: "9005"
+      RAFT_METRICS_PORT: "9100"
+      RAFT_DATA_DIR: /data/n5
+      RAFT_PEERS: n1=raft-1:9001,n2=raft-2:9002,n3=raft-3:9003,n4=raft-4:9004,n5=raft-5:9005
+    ports:
+      - "9005:9005"
+      - "9105:9100"
+    volumes:
+      - raft5-5-data:/data/n5
+    networks:
+      - raftnet5
+
+volumes:
+  raft5-1-data:
+  raft5-2-data:
+  raft5-3-data:
+  raft5-4-data:
+  raft5-5-data:
+
+networks:
+  raftnet5:
+    driver: bridge

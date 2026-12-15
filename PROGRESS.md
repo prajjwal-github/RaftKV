@@ -27,7 +27,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - Atomic metadata file (`currentTerm`, `votedFor`) via write-temp + fsync + atomic rename + fsync dir
   - DoD: crash-recovery tests + fault-injecting storage crashing at every byte boundary of a write; recovery never yields a corrupt or reordered log
 
-- [ ] **Phase 5: gRPC transport, server, client, Docker**
+- [x] **Phase 5: gRPC transport, server, client, Docker**
   - Protobuf definitions (`raftkv.proto`) and gRPC `Transport` implementation
   - `kv-server` event-loop runtime, configuration, and `main()`
   - `kv-client` with leader discovery, NOT_LEADER redirects, retries, and idempotent sequence numbers

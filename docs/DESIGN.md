@@ -280,6 +280,8 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
 | §5.3 State machine apply & KV ops | `KvStateMachine#apply`, `KvCommand`, `KvResponse` | Deterministic `GET`/`PUT`/`DELETE`/`CAS` + monotonic index check |
 | Figure 2 Persistent state (`currentTerm`, `votedFor`) | `MetadataStore#save`, `MetadataStore#load` | Atomic write-temp + fsync + rename + fsync-dir + CRC32C |
 | Figure 2 Persistent `log[]` | `FileStorage`, `WalSegment` | Segmented WAL with CRC32C per record, fsync, torn-tail truncation |
+| §5.1–§5.3 gRPC RPC transport | `GrpcTransport`, `RaftProtoCodec`, `raftkv.proto` | Async HTTP/2 envelope delivery decoupled behind `Transport` SPI |
+| §8 Client leader discovery & retries | `RaftKvClient`, `RaftServerNode.KvServiceImpl` | Redirect hints + idempotent `(clientId, sequenceNumber)` across retries |
 
 ## 6. Common Raft Pitfalls Checklist
 

@@ -236,6 +236,7 @@
                         <consoleOutput>true</consoleOutput>
                         <failsOnError>true</failsOnError>
                         <includeTestSourceDirectory>true</includeTestSourceDirectory>
+                        <excludes>io/raftkv/proto/**</excludes>
                     </configuration>
                 </plugin>
             </plugins>

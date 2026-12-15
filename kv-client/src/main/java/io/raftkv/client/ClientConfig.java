@@ -1,9 +1,9 @@
 package io.raftkv.client;
 
 /**
- * Client configuration for {@code RaftKvClient} (full client implemented in Phase 5).
+ * Configuration for {@link RaftKvClient}.
  */
-public record ClientConfig(long requestTimeoutMillis, int maxRetries) {
+public record ClientConfig(long requestTimeoutMillis, int maxRetries, long retryBackoffMillis) {
 
     public ClientConfig {
         if (requestTimeoutMillis <= 0) {
@@ -12,9 +12,12 @@ public record ClientConfig(long requestTimeoutMillis, int maxRetries) {
         if (maxRetries < 0) {
             throw new IllegalArgumentException("maxRetries must be >= 0");
         }
+        if (retryBackoffMillis < 0) {
+            throw new IllegalArgumentException("retryBackoffMillis must be >= 0");
+        }
     }
 
     public static ClientConfig defaults() {
-        return new ClientConfig(2_000L, 5);
+        return new ClientConfig(2_000L, 10, 50L);
     }
 }

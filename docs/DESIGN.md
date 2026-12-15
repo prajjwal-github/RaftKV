@@ -278,6 +278,8 @@ Whenever `RaftNode` modifies `currentTerm`, `votedFor`, or its log, it assigns a
 | §5.3 Fast backtracking & leader replication | `RaftNode#handleAppendEntriesResponse`, `RaftNode#sendAppendEntriesToPeer` | Uses `(conflictTerm, conflictIndex)` hints |
 | §5.4.2 Current-term-only commit & Figure 8 | `RaftNode#advanceLeaderCommitIndex`, `RaftNode#becomeLeader` | NOOP entry on election + current-term commit check |
 | §5.3 State machine apply & KV ops | `KvStateMachine#apply`, `KvCommand`, `KvResponse` | Deterministic `GET`/`PUT`/`DELETE`/`CAS` + monotonic index check |
+| Figure 2 Persistent state (`currentTerm`, `votedFor`) | `MetadataStore#save`, `MetadataStore#load` | Atomic write-temp + fsync + rename + fsync-dir + CRC32C |
+| Figure 2 Persistent `log[]` | `FileStorage`, `WalSegment` | Segmented WAL with CRC32C per record, fsync, torn-tail truncation |
 
 ## 6. Common Raft Pitfalls Checklist
 

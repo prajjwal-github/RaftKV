@@ -21,7 +21,7 @@ Track of the 10-phase autonomous build of **RaftKV**. Each phase is only checked
   - Apply loop and deterministic `KvStateMachine` (`GET`, `PUT`, `DELETE`, `CAS`)
   - DoD: unit + simulation tests including Figure 8 scenario; logs converge after partitions heal
 
-- [ ] **Phase 4: Persistence (WAL) and crash recovery**
+- [x] **Phase 4: Persistence (WAL) and crash recovery**
   - Segmented WAL with CRC32C per record and `FileChannel.force`
   - Torn-write detection and truncation on recovery
   - Atomic metadata file (`currentTerm`, `votedFor`) via write-temp + fsync + atomic rename + fsync dir
